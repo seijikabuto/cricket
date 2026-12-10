@@ -25,12 +25,32 @@ public class CatchPath : MonoBehaviour
     [SerializeField, Min(0.01f)] private float ballDiameter = 0.15f;
     [SerializeField, Min(0.01f)] private float ballFollowSpeed = 20f;
 
-    [SerializeField, Min(0f)] private float nearZeroThreshold = 0.05f;
+    [SerializeField, Min(0.01f), Tooltip("Larger values require a longer change in smoothed X velocity direction.")]
+    private float velocitySignAveragingTime = 0.35f;
+    [SerializeField, Min(0f), Tooltip("Cumulative distance along the recorded XY trail before direction detection starts. Independent of Path Scale.")]
+    private float minimumDirectionSwitchDistance = 0.1f;
 
     private RectTransform playbackEventEntries;
     private RectTransform xVelocityEntries;
     private int previousVelocitySampleIndex;
-    private int previousAccelerationXSign;
+    [SerializeField, Min(0.01f)] private float xVelocityFollowSpeed = 8f;
+    private TMP_Text smoothedXVelocityText;
+    private TMP_Text lowestYText;
+    private TMP_Text lowestYVelocityText;
+    private TMP_Text lowestYVelocitySumsText;
+    private float displayedMinimumDistance;
+    private int bounceSampleIndex = -1;
+    private int playedBounceSampleIndex = -1;
+    private RectTransform postBounceVelocityEntries;
+    private TMP_Text postBounceVelocityChunk;
+    private readonly System.Text.StringBuilder postBounceVelocityRows = new System.Text.StringBuilder();
+    private int postBounceVelocityRowsInChunk;
+    private float smoothedXVelocity;
+    private float? targetXVelocity;
+    private float averageVelocitySign;
+    private int establishedVelocitySign;
+    private double lastVelocityEventElapsedMs;
+    private float distanceTraveled;
     private LineRenderer positionLine;
     private SpriteRenderer ballMarker;
     private Sprite ballSprite;
@@ -63,8 +83,11 @@ public class CatchPath : MonoBehaviour
             catchNumberText = CreateCatchNumberText(canvas.transform);
 
         CreateTrailToggle(canvas.transform);
+        CreateSmoothedXVelocityText(canvas.transform);
+        CreateLowestYText(canvas.transform);
         playbackEventEntries = CreatePlaybackList(canvas.transform, "Playback events", -20f);
         xVelocityEntries = CreatePlaybackList(canvas.transform, "X velocity (units/s)", -220f);
+        postBounceVelocityEntries = CreatePlaybackList(canvas.transform, "Y velocity after bounce (m/s)", -20f, -270f);
         CreateBallMarker();
         positionLine.useWorldSpace = false;
         var gradient = positionLine.colorGradient;
@@ -143,13 +166,13 @@ public class CatchPath : MonoBehaviour
         toggle.onValueChanged.AddListener(show => positionLine.enabled = show);
     }
 
-    private RectTransform CreatePlaybackList(Transform canvas, string heading, float topOffset)
+    private RectTransform CreatePlaybackList(Transform canvas, string heading, float topOffset, float rightOffset = -20f)
     {
         var panel = new GameObject(heading, typeof(RectTransform), typeof(Image), typeof(ScrollRect));
         panel.transform.SetParent(canvas, false);
         var panelRect = (RectTransform)panel.transform;
         panelRect.anchorMin = panelRect.anchorMax = panelRect.pivot = Vector2.one;
-        panelRect.anchoredPosition = new Vector2(-20f, topOffset);
+        panelRect.anchoredPosition = new Vector2(rightOffset, topOffset);
         panelRect.sizeDelta = new Vector2(240f, 190f);
         panel.GetComponent<Image>().color = new Color(0.12f, 0.16f, 0.21f, 0.95f);
 
@@ -196,30 +219,6 @@ public class CatchPath : MonoBehaviour
         return entries;
     }
 
-    private void RecordPlaybackEvents(int index)
-    {
-        if (accelerationBySample == null)
-            return;
-
-        var sample = accelerationBySample[index];
-        if (index > 0 &&
-            accelerationBySample[index - 1].Magnitude > nearZeroThreshold &&
-            sample.Magnitude <= nearZeroThreshold)
-        {
-            AddPlaybackEvent(index, System.FormattableString.Invariant($"Magnitude {sample.Magnitude:0.000}"));
-        }
-
-        float ax = sample.Direction.x;
-        if (ax == 0f)
-            return;
-
-        int sign = ax > 0f ? 1 : -1;
-        if (previousAccelerationXSign != 0 && sign != previousAccelerationXSign)
-            AddPlaybackEvent(index, "Changes direction");
-
-        previousAccelerationXSign = sign;
-    }
-
     private void AddPlaybackEvent(int index, string message)
     {
         double seconds = (timeline[index].Time - timeline[0].Time) / 1000.0;
@@ -233,7 +232,9 @@ public class CatchPath : MonoBehaviour
 
     private void ClearPlaybackEvents()
     {
-        previousAccelerationXSign = 0;
+        averageVelocitySign = 0f;
+        establishedVelocitySign = 0;
+        lastVelocityEventElapsedMs = 0;
         for (int i = playbackEventEntries.childCount - 1; i >= 0; i--)
         {
             var entry = playbackEventEntries.GetChild(i).gameObject;
@@ -242,6 +243,190 @@ public class CatchPath : MonoBehaviour
         }
 
         playbackEventEntries.anchoredPosition = Vector2.zero;
+    }
+
+    private void CreateSmoothedXVelocityText(Transform canvas)
+    {
+        var labelObject = new GameObject("Smoothed X Velocity", typeof(RectTransform), typeof(TextMeshProUGUI));
+        labelObject.transform.SetParent(canvas, false);
+        smoothedXVelocityText = labelObject.GetComponent<TextMeshProUGUI>();
+        var rect = smoothedXVelocityText.rectTransform;
+        rect.anchorMin = rect.anchorMax = rect.pivot = new Vector2(0f, 1f);
+        rect.anchoredPosition = new Vector2(20f, -112f);
+        rect.sizeDelta = new Vector2(275f, 50f);
+        smoothedXVelocityText.fontSize = 18f;
+        smoothedXVelocityText.raycastTarget = false;
+    }
+
+    private void CreateLowestYText(Transform canvas)
+    {
+        var labelObject = new GameObject("Lowest Y After Minimum Distance",
+            typeof(RectTransform), typeof(TextMeshProUGUI));
+        labelObject.transform.SetParent(canvas, false);
+        lowestYText = labelObject.GetComponent<TextMeshProUGUI>();
+        var rect = lowestYText.rectTransform;
+        rect.anchorMin = rect.anchorMax = rect.pivot = new Vector2(0f, 1f);
+        rect.anchoredPosition = new Vector2(20f, -170f);
+        rect.sizeDelta = new Vector2(275f, 60f);
+        lowestYText.fontSize = 18f;
+        lowestYText.raycastTarget = false;
+
+        var sumsObject = new GameObject("Y Velocity Sums", typeof(RectTransform), typeof(TextMeshProUGUI));
+        sumsObject.transform.SetParent(canvas, false);
+        lowestYVelocitySumsText = sumsObject.GetComponent<TextMeshProUGUI>();
+        var sumsRect = lowestYVelocitySumsText.rectTransform;
+        sumsRect.anchorMin = sumsRect.anchorMax = sumsRect.pivot = new Vector2(0f, 1f);
+        sumsRect.anchoredPosition = new Vector2(20f, -225f);
+        sumsRect.sizeDelta = new Vector2(275f, 65f);
+        lowestYVelocitySumsText.fontSize = 16f;
+        lowestYVelocitySumsText.raycastTarget = false;
+
+        var velocityObject = new GameObject("Y Velocity Around Lowest Y",
+            typeof(RectTransform), typeof(TextMeshProUGUI));
+        velocityObject.transform.SetParent(canvas, false);
+        lowestYVelocityText = velocityObject.GetComponent<TextMeshProUGUI>();
+        var velocityRect = lowestYVelocityText.rectTransform;
+        velocityRect.anchorMin = velocityRect.anchorMax = velocityRect.pivot = new Vector2(0f, 1f);
+        velocityRect.anchoredPosition = new Vector2(20f, -295f);
+        velocityRect.sizeDelta = new Vector2(275f, 255f);
+        lowestYVelocityText.fontSize = 16f;
+        lowestYVelocityText.raycastTarget = false;
+    }
+
+    private void RefreshLowestY()
+    {
+        displayedMinimumDistance = minimumDirectionSwitchDistance;
+        bounceSampleIndex = -1;
+        float traveled = 0f;
+        int lowestIndex = -1;
+        for (int i = 0; i < timeline.Length; i++)
+        {
+            if (i > 0)
+                traveled += Vector2.Distance(timeline[i - 1].Value, timeline[i].Value);
+
+            if (traveled >= displayedMinimumDistance &&
+                (lowestIndex < 0 || timeline[i].Value.y < timeline[lowestIndex].Value.y))
+                lowestIndex = i;
+        }
+
+        if (lowestIndex < 0)
+        {
+            lowestYText.text = timeline.Length == 0
+                ? "Lowest Y after minimum distance\nNo samples"
+                : "Lowest Y after minimum distance\nDistance not reached";
+            lowestYVelocityText.text = string.Empty;
+            lowestYVelocitySumsText.text = string.Empty;
+            return;
+        }
+
+        var lowest = timeline[lowestIndex];
+        double seconds = (lowest.Time - timeline[0].Time) / 1000.0;
+        lowestYText.text = System.FormattableString.Invariant(
+            $"Lowest Y after minimum distance\n{lowest.Value.y:0.00000} m at {seconds:0.000} s");
+        RefreshLowestYVelocity(lowestIndex);
+    }
+
+    private void RefreshLowestYVelocity(int lowestIndex)
+    {
+        const int samplesOnEachSide = 5;
+        int first = Mathf.Max(0, lowestIndex - samplesOnEachSide);
+        int last = Mathf.Min(timeline.Length - 1, lowestIndex + samplesOnEachSide);
+        int previous = Mathf.Max(0, first - 1);
+        while (previous > 0 && timeline[previous - 1].Time == timeline[previous].Time)
+            previous--;
+
+        double beforeSum = 0;
+        double afterSum = 0;
+        int beforeCount = 0;
+        int afterCount = 0;
+        var text = new System.Text.StringBuilder("Y velocity around lowest Y (m/s)");
+        for (int i = first; i <= last; i++)
+        {
+            double seconds = (timeline[i].Time - timeline[0].Time) / 1000.0;
+            string velocityText = "—";
+            if (TryGetAxisVelocity(i, previous, vertical: true, out double velocity))
+            {
+                velocityText = velocity.ToString("+0.000;-0.000;0.000", CultureInfo.InvariantCulture);
+                previous = i;
+                if (i < lowestIndex)
+                {
+                    beforeSum += velocity;
+                    beforeCount++;
+                }
+                else if (i > lowestIndex)
+                {
+                    afterSum += velocity;
+                    afterCount++;
+                }
+            }
+
+            text.AppendLine();
+            if (i == lowestIndex)
+                text.Append("<b>▶ ");
+
+            text.Append(System.FormattableString.Invariant($"{seconds:0.000} s   ·   {velocityText}"));
+            if (i == lowestIndex)
+                text.Append("</b>");
+        }
+
+        if (beforeCount > 0 && afterCount > 0 && beforeSum < afterSum)
+            bounceSampleIndex = lowestIndex;
+
+        lowestYVelocityText.text = text.ToString();
+        string before = beforeCount > 0 ? beforeSum.ToString("+0.000;-0.000;0.000", CultureInfo.InvariantCulture) : "—";
+        string after = afterCount > 0 ? afterSum.ToString("+0.000;-0.000;0.000", CultureInfo.InvariantCulture) : "—";
+        lowestYVelocitySumsText.text =
+            $"Y velocity sums (m/s)\nBefore ({beforeCount}/{samplesOnEachSide}): {before}\nAfter ({afterCount}/{samplesOnEachSide}): {after}";
+    }
+
+    private bool TryGetAxisVelocity(int index, int previousIndex, bool vertical, out double velocity)
+    {
+        var current = timeline[index];
+        var previous = timeline[previousIndex];
+        double seconds = (current.Time - previous.Time) / 1000.0;
+        Vector2 displacement = current.Value - previous.Value;
+        velocity = seconds > 0 ? (vertical ? displacement.y : displacement.x) / seconds : 0;
+        return seconds > 0;
+    }
+
+    private void UpdateSmoothedXVelocity()
+    {
+        if (!targetXVelocity.HasValue)
+            return;
+
+        float blend = 1f - Mathf.Exp(-xVelocityFollowSpeed * Time.unscaledDeltaTime);
+        smoothedXVelocity = Mathf.Lerp(smoothedXVelocity, targetXVelocity.Value, blend);
+        smoothedXVelocityText.text = System.FormattableString.Invariant(
+            $"Smoothed X velocity\n{smoothedXVelocity:+0.000;-0.000;0.000} units/s");
+        UpdateVelocityDirectionEvent();
+    }
+
+    private void UpdateVelocityDirectionEvent()
+    {
+        double playbackDeltaSeconds = (elapsedMs - lastVelocityEventElapsedMs) / 1000.0;
+        lastVelocityEventElapsedMs = elapsedMs;
+        if (playbackDeltaSeconds <= 0 || visibleCount == 0 ||
+            distanceTraveled < minimumDirectionSwitchDistance)
+            return;
+
+        const float velocityDeadZone = 0.001f;
+        float sign = Mathf.Abs(smoothedXVelocity) < velocityDeadZone ? 0f : Mathf.Sign(smoothedXVelocity);
+        float blend = 1f - Mathf.Exp(-(float)playbackDeltaSeconds / velocitySignAveragingTime);
+        averageVelocitySign = Mathf.Lerp(averageVelocitySign, sign, blend);
+
+        const float dominanceThreshold = 0.6f;
+        if (Mathf.Abs(averageVelocitySign) < dominanceThreshold)
+            return;
+
+        int direction = averageVelocitySign > 0f ? 1 : -1;
+        if (establishedVelocitySign != 0 && direction != establishedVelocitySign)
+        {
+            string message = direction > 0 ? "Direction switch to +X" : "Direction switch to −X";
+            AddPlaybackEvent(visibleCount - 1, message);
+            isPlaying = false;
+        }
+
+        establishedVelocitySign = direction;
     }
 
     private void RecordXVelocity(int index)
@@ -253,12 +438,11 @@ public class CatchPath : MonoBehaviour
             return;
         }
 
-        var previous = timeline[previousVelocitySampleIndex];
-        double intervalSeconds = (current.Time - previous.Time) / 1000.0;
-        if (intervalSeconds <= 0)
+        distanceTraveled += Vector2.Distance(timeline[index - 1].Value, current.Value);
+        if (!TryGetAxisVelocity(index, previousVelocitySampleIndex, vertical: false, out double vx))
             return;
 
-        double vx = (current.Value.x - previous.Value.x) / intervalSeconds;
+        targetXVelocity = (float)vx;
         double timeSeconds = (current.Time - timeline[0].Time) / 1000.0;
         previousVelocitySampleIndex = index;
 
@@ -281,8 +465,59 @@ public class CatchPath : MonoBehaviour
         entry.text = System.FormattableString.Invariant($"{timeSeconds:0.000} s   ·   {vx:+0.000;-0.000;0.000}");
     }
 
+    private void RecordPostBounceVelocity(int index)
+    {
+        if (playedBounceSampleIndex < 0 || index <= playedBounceSampleIndex ||
+            !TryGetAxisVelocity(index, previousVelocitySampleIndex, vertical: true, out double velocity))
+            return;
+
+        const int rowsPerChunk = 32;
+        if (postBounceVelocityChunk == null || postBounceVelocityRowsInChunk == rowsPerChunk)
+        {
+            var chunk = new GameObject("Post-bounce Y velocity readings",
+                typeof(RectTransform), typeof(TextMeshProUGUI));
+            chunk.transform.SetParent(postBounceVelocityEntries, false);
+            postBounceVelocityChunk = chunk.GetComponent<TextMeshProUGUI>();
+            postBounceVelocityChunk.fontSize = 16f;
+            postBounceVelocityChunk.raycastTarget = false;
+            postBounceVelocityRows.Clear();
+            postBounceVelocityRowsInChunk = 0;
+        }
+
+        double timeSeconds = (timeline[index].Time - timeline[0].Time) / 1000.0;
+        if (postBounceVelocityRowsInChunk > 0)
+            postBounceVelocityRows.AppendLine();
+
+        postBounceVelocityRows.Append(System.FormattableString.Invariant(
+            $"{timeSeconds:0.000} s   ·   {velocity:+0.000;-0.000;0.000}"));
+        postBounceVelocityRowsInChunk++;
+        postBounceVelocityChunk.text = postBounceVelocityRows.ToString();
+    }
+
+    private void ResetPostBounceVelocity()
+    {
+        playedBounceSampleIndex = -1;
+        postBounceVelocityChunk = null;
+        postBounceVelocityRows.Clear();
+        postBounceVelocityRowsInChunk = 0;
+        for (int i = postBounceVelocityEntries.childCount - 1; i >= 0; i--)
+        {
+            var child = postBounceVelocityEntries.GetChild(i);
+            child.gameObject.SetActive(false);
+            child.SetParent(null, false);
+            Destroy(child.gameObject);
+        }
+
+        postBounceVelocityEntries.anchoredPosition = Vector2.zero;
+    }
+
     private void ResetXVelocity()
     {
+        ResetPostBounceVelocity();
+        distanceTraveled = 0f;
+        targetXVelocity = null;
+        smoothedXVelocity = 0f;
+        smoothedXVelocityText.text = "Smoothed X velocity\n—";
         previousVelocitySampleIndex = 0;
         for (int i = xVelocityEntries.childCount - 1; i >= 0; i--)
         {
@@ -389,6 +624,9 @@ public class CatchPath : MonoBehaviour
         else if (accelerationSamples != loadedAccelerationSamples)
             RefreshAcceleration();
 
+        if (displayedMinimumDistance != minimumDirectionSwitchDistance)
+            RefreshLowestY();
+
         positionLine.widthMultiplier = lineWidth;
         if (drawnScale != pathScale)
         {
@@ -443,9 +681,15 @@ public class CatchPath : MonoBehaviour
             int previousCount = visibleCount;
             visibleCount = nextCount;
             UpdatePositionLine(previousCount);
+            if (playedBounceSampleIndex < 0 && bounceSampleIndex >= previousCount && bounceSampleIndex < nextCount)
+            {
+                playedBounceSampleIndex = bounceSampleIndex;
+                AddPlaybackEvent(bounceSampleIndex, "Bounce");
+            }
+
             for (int index = previousCount; index < nextCount; index++)
             {
-                RecordPlaybackEvents(index);
+                RecordPostBounceVelocity(index);
                 RecordXVelocity(index);
             }
         }
@@ -463,6 +707,7 @@ public class CatchPath : MonoBehaviour
 
     private void UpdateVisualization()
     {
+        UpdateSmoothedXVelocity();
         UpdateBallMarker();
         if (visibleCount == 0 || accelerationBySample == null)
         {
@@ -542,6 +787,7 @@ public class CatchPath : MonoBehaviour
     private void RefreshPath()
     {
         ResetXVelocity();
+        ClearPlaybackEvents();
         drawnSamples = samples;
         drawnScale = pathScale;
         positionLine.positionCount = 0;
@@ -555,6 +801,7 @@ public class CatchPath : MonoBehaviour
         timeline = drawnSamples != null
             ? ReadTimeline(drawnSamples)
             : System.Array.Empty<(double, Vector2, float)>();
+        RefreshLowestY();
         RefreshAcceleration();
 
         if (accelerationArrow != null)
@@ -564,7 +811,6 @@ public class CatchPath : MonoBehaviour
 
     private void RefreshAcceleration()
     {
-        ClearPlaybackEvents();
         loadedAccelerationSamples = accelerationSamples;
         accelerationBySample = null;
         if (accelerationSamples == null || timeline.Length == 0)
