@@ -151,12 +151,19 @@ MonoBehaviour:
   m_EditorClassIdentifier: Assembly-CSharp::CatchPath
   samples: {fileID: 4900000, guid: 8700db4e63cabed41a0924fcfb0b82b9, type: 3}
   accelerationSamples: {fileID: 4900000, guid: d66c0fa281a84544d9ebd68fa414b381, type: 3}
-  useAcceleration: 1
-  catchId: 17
   lineWidth: 0.5
   pathScale: 5
-  stepTime: 0.005
+  arrowLength: 5
+  catchId: 17
+  stepTime: 0.01
   catchNumberText: {fileID: 0}
+  ballDiameter: 1
+  ballFollowSpeed: 20
+  velocitySignAveragingTime: 0.1
+  minimumDirectionSwitchDistance: 10
+  xVelocityFollowSpeed: 8
+  simulatedBounceGravity: 9.81
+  bounceMagnitudeBoost: 0.5
 --- !u!4 &250913207
 Transform:
   m_ObjectHideFlags: 0
