@@ -43,6 +43,8 @@ public class CatchPath : MonoBehaviour
     [SerializeField, Min(0.01f)] private float xVelocityFollowSpeed = 8f;
     private TMP_Text smoothedXVelocityText;
     private TMP_Text lowestYText;
+    private TMP_Text impactMagnitudeText;
+    private int displayedImpactSample = -2;
     private float displayedMinimumDistance;
     private int bounceSampleIndex = -1;
     private int lowestYSampleIndex = -1;
@@ -61,6 +63,12 @@ public class CatchPath : MonoBehaviour
     private float releaseRelativeSpeed = 0.65f;
     [SerializeField, Range(0.05f, 1f), Tooltip("Minimum increase in XZ speed as a fraction of the arc's reference speed.")]
     private float releaseRelativeSpeedIncrease = 0.3f;
+    [SerializeField, Min(1f), Tooltip("Maximum recorded milliseconds after confirmed XZ motion onset to look for a release magnitude peak.")]
+    private float releasePeakWindowMs = 120f;
+    [SerializeField, Min(1f), Tooltip("Maximum recorded milliseconds before confirmed XZ motion onset to look for a release magnitude peak.")]
+    private float releasePeakLookbackMs = 250f;
+    [SerializeField, Range(0f, 1f), Tooltip("Minimum prominence relative to the strongest motion-qualified release peak.")]
+    private float releasePeakRelativeProminence = 0.35f;
     [SerializeField, Min(0f), Tooltip("Minimum magnitude rise above the previous five retained samples.")]
     private float bounceMinimumMagnitudeRise = 0.2f;
     [SerializeField, Min(0f), Tooltip("Recorded milliseconds to ignore after the release pulse.")]
@@ -158,6 +166,8 @@ public class CatchPath : MonoBehaviour
         CreateReleaseMagnitudeText(canvas.transform);
         CreateSmoothedXVelocityText(canvas.transform);
         CreateLowestYText(canvas.transform);
+        impactMagnitudeText = CreateGraphText(canvas.transform, "", 20f, 225f, 275f, 235f, 16f);
+        impactMagnitudeText.gameObject.name = "Magnitude Before Spike";
         playbackEventEntries = CreatePlaybackList(canvas.transform, "Playback events", -20f);
         xVelocityEntries = CreatePlaybackList(canvas.transform, "X velocity (units/s)", -220f);
         CreateAccelerationGraph(canvas.transform);
@@ -590,6 +600,7 @@ public class CatchPath : MonoBehaviour
     private void DrawAccelerationGraph()
     {
         lastGraphSample = lastGraphRelease = -2;
+        displayedImpactSample = -2;
         bool hasData = accelerationBySample != null && accelerationBySample.Length > 0;
         accelerationGraphPlot.enabled = hasData;
         accelerationGraphScale.text = string.Empty;
@@ -1069,7 +1080,7 @@ public class CatchPath : MonoBehaviour
     private int FindReleaseSample()
     {
         releaseAccelerationSampleIndex = -1;
-        if (timeline.Length < 4)
+        if (timeline.Length < 4 || accelerationBySample == null)
             return -1;
 
         const double windowMs = 35;
@@ -1091,6 +1102,8 @@ public class CatchPath : MonoBehaviour
             return -1;
 
         double searchEnd = timeline[0].Time + releaseSearchSeconds * 1000.0;
+        var candidatePeaks = new Dictionary<int, float>();
+        float strongestProminence = 0f;
         for (int i = 1; i < arcEnd && timeline[i].Time <= searchEnd; i++)
         {
             int middle = FindSampleAfterWindow(i, windowMs, arcEnd);
@@ -1112,11 +1125,24 @@ public class CatchPath : MonoBehaviour
                 speed - HorizontalSpeed(before, i) < referenceSpeed * releaseRelativeSpeedIncrease)
                 continue;
 
-            releaseAccelerationSampleIndex = FindNearbyReleasePulse(i);
-            return i;
+            int peak = FindNearbyReleasePeak(i, arcEnd, searchEnd, out float prominence);
+            if (peak < 0)
+                continue;
+
+            candidatePeaks[peak] = prominence;
+            strongestProminence = Mathf.Max(strongestProminence, prominence);
         }
 
-        return -1;
+        int release = -1;
+        float requiredProminence = strongestProminence * releasePeakRelativeProminence;
+        foreach (var peak in candidatePeaks)
+        {
+            if (peak.Value >= requiredProminence && (release < 0 || peak.Key < release))
+                release = peak.Key;
+        }
+
+        releaseAccelerationSampleIndex = release;
+        return release;
     }
 
     private Vector2 HorizontalDisplacement(int start, int end)
@@ -1144,33 +1170,44 @@ public class CatchPath : MonoBehaviour
         return -1;
     }
 
-    private int FindNearbyReleasePulse(int release)
+    private int FindNearbyReleasePeak(int motionStart, int arcEnd, double searchEnd, out float prominence)
     {
-        if (accelerationBySample == null)
-            return -1;
-
         const int baselineSamples = 5;
-        const double pulseWindowMs = 75;
-        double releaseTime = timeline[release].Time;
-        int first = release;
-        while (first > baselineSamples && releaseTime - timeline[first - 1].Time <= pulseWindowMs)
+        const double baselineWindowMs = 100;
+        double motionTime = timeline[motionStart].Time;
+        int first = motionStart;
+        while (first > baselineSamples && motionTime - timeline[first - 1].Time <= releasePeakLookbackMs)
             first--;
 
         int peak = -1;
-        float bestRise = 0f;
+        float highest = float.NegativeInfinity;
+        prominence = 0f;
         for (int i = Mathf.Max(first, baselineSamples);
-             i < timeline.Length && timeline[i].Time - releaseTime <= pulseWindowMs; i++)
+             i < arcEnd && i + 1 < timeline.Length && timeline[i].Time <= searchEnd &&
+             timeline[i].Time - motionTime <= releasePeakWindowMs; i++)
         {
-            float baseline = 0f;
-            for (int j = i - baselineSamples; j < i; j++)
-                baseline += accelerationBySample[j].Magnitude;
+            float magnitude = accelerationBySample[i].Magnitude;
+            if (magnitude <= highest || magnitude <= accelerationBySample[i - 1].Magnitude ||
+                magnitude < accelerationBySample[i + 1].Magnitude)
+                continue;
 
-            float rise = accelerationBySample[i].Magnitude - baseline / baselineSamples;
-            if (rise > bestRise && rise >= releaseMinimumAccelerationRise)
+            float baseline = float.PositiveInfinity;
+            for (int anchor = i; anchor >= baselineSamples && timeline[i].Time - timeline[anchor].Time <= baselineWindowMs;
+                 anchor--)
             {
-                bestRise = rise;
-                peak = i;
+                float sum = 0f;
+                for (int j = anchor - baselineSamples; j < anchor; j++)
+                    sum += accelerationBySample[j].Magnitude;
+
+                baseline = Mathf.Min(baseline, sum / baselineSamples);
             }
+
+            if (magnitude <= baseline || magnitude - baseline < releaseMinimumAccelerationRise)
+                continue;
+
+            peak = i;
+            highest = magnitude;
+            prominence = magnitude - baseline;
         }
 
         return peak;
@@ -1247,6 +1284,7 @@ public class CatchPath : MonoBehaviour
         UpdateBallMarker();
         UpdateAccelerationGraphMarkers();
         UpdateTurnMarker(bounceMarker, bounceSampleIndex);
+        UpdateImpactMagnitudeText();
         UpdateBallMagnitudeText();
         if (autoPauseToggle.isOn != autoPauseOnDirectionSwitch)
             autoPauseToggle.SetIsOnWithoutNotify(autoPauseOnDirectionSwitch);
@@ -1290,6 +1328,76 @@ public class CatchPath : MonoBehaviour
         accelerationArrow.localRotation = Quaternion.FromToRotation(Vector3.right, direction.normalized);
         accelerationArrow.localScale = Vector3.one * (arrowLength * magnitude);
         accelerationArrow.gameObject.SetActive(true);
+    }
+
+    private void UpdateImpactMagnitudeText()
+    {
+        const string heading = "Magnitude before spike (sensor units)";
+        int sample = accelerationBySample != null && bounceSampleIndex >= 0 && bounceSampleIndex < visibleCount
+            ? bounceSampleIndex
+            : -1;
+        if (sample == displayedImpactSample)
+            return;
+
+        displayedImpactSample = sample;
+        if (sample < 0)
+        {
+            impactMagnitudeText.text = heading + "\n—";
+            return;
+        }
+
+        var text = new System.Text.StringBuilder(heading);
+        text.Append("\nOffset (ms)<pos=120px>Magnitude");
+        double impactTime = timeline[sample].Time;
+        const int samplesPerSide = 5;
+        int firstBefore = Mathf.Max(0, sample - samplesPerSide);
+        int lastAfter = Mathf.Min(timeline.Length - 1, sample + samplesPerSide);
+        for (int i = firstBefore; i <= sample; i++)
+        {
+            double offset = timeline[i].Time - impactTime;
+            float magnitude = accelerationBySample[i].Magnitude;
+            text.AppendLine();
+            if (i == sample)
+                text.Append("<b>Spike ");
+
+            text.Append(System.FormattableString.Invariant($"{offset:0.0}<pos=120px>{magnitude:0.000}"));
+            if (i == sample)
+                text.Append("</b>");
+        }
+
+        text.AppendLine();
+        text.Append("Incoming speed: ").Append(FormatImpactSpeed(firstBefore, sample - 1));
+        text.AppendLine();
+        text.Append("Outgoing speed: ").Append(FormatImpactSpeed(sample + 1, lastAfter));
+        impactMagnitudeText.text = text.ToString();
+    }
+
+    private string FormatImpactSpeed(int first, int last)
+    {
+        if (last <= first)
+            return "—";
+
+        var origin = timeline[first];
+        int count = last - first + 1;
+        double timeSum = 0, timeSquaredSum = 0;
+        Vector3 positionSum = Vector3.zero;
+        Vector3 timePositionSum = Vector3.zero;
+        for (int i = first; i <= last; i++)
+        {
+            double seconds = (timeline[i].Time - origin.Time) / 1000.0;
+            Vector3 displacement = timeline[i].Value - origin.Value;
+            timeSum += seconds;
+            timeSquaredSum += seconds * seconds;
+            positionSum += displacement;
+            timePositionSum += (float)seconds * displacement;
+        }
+
+        double timeVariance = timeSquaredSum - timeSum * timeSum / count;
+        if (timeVariance <= 0)
+            return "—";
+
+        Vector3 velocity = (timePositionSum - (float)(timeSum / count) * positionSum) / (float)timeVariance;
+        return System.FormattableString.Invariant($"{velocity.magnitude:0.00} m/s");
     }
 
     private void UpdateTurnMarker(MeshRenderer marker, int sampleIndex)
