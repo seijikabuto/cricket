@@ -15,7 +15,7 @@ public class CatchPath : MonoBehaviour
     public TextAsset accelerationSamples;
     public float lineWidth = 0.02f;
     [SerializeField, Min(0.01f)] private float pathScale = 1f;
-    [SerializeField, Min(0.01f)] private float arrowLength = 0.25f;
+    [SerializeField, Min(0.01f), Tooltip("Arrow length at an acceleration magnitude of 1.")] private float arrowLength = 0.25f;
     public int catchId = 1;
     [SerializeField, Min(0f), Tooltip("Seconds per point. Zero uses the recorded timestamps. Applied when playback starts from the beginning.")]
     private float stepTime = 0f;
@@ -25,6 +25,12 @@ public class CatchPath : MonoBehaviour
     [SerializeField, Min(0.01f)] private float ballDiameter = 0.15f;
     [SerializeField, Min(0.01f)] private float ballFollowSpeed = 20f;
 
+    [SerializeField, Min(0f)] private float nearZeroThreshold = 0.05f;
+
+    private RectTransform playbackEventEntries;
+    private RectTransform xVelocityEntries;
+    private int previousVelocitySampleIndex;
+    private int previousAccelerationXSign;
     private LineRenderer positionLine;
     private SpriteRenderer ballMarker;
     private Sprite ballSprite;
@@ -36,10 +42,10 @@ public class CatchPath : MonoBehaviour
     private Material arrowMaterial;
     private int[] catchIds = System.Array.Empty<int>();
     private int drawnCatchId;
-    private (double Time, Vector2 Value)[] timeline = System.Array.Empty<(double, Vector2)>();
+    private (double Time, Vector2 Value, float Magnitude)[] timeline = System.Array.Empty<(double, Vector2, float)>();
     private TextAsset drawnSamples;
     private TextAsset loadedAccelerationSamples;
-    private Vector2[] accelerationBySample;
+    private (Vector2 Direction, float Magnitude)[] accelerationBySample;
     private int visibleCount;
     private bool isPlaying;
     private double elapsedMs;
@@ -57,6 +63,8 @@ public class CatchPath : MonoBehaviour
             catchNumberText = CreateCatchNumberText(canvas.transform);
 
         CreateTrailToggle(canvas.transform);
+        playbackEventEntries = CreatePlaybackList(canvas.transform, "Playback events", -20f);
+        xVelocityEntries = CreatePlaybackList(canvas.transform, "X velocity (units/s)", -220f);
         CreateBallMarker();
         positionLine.useWorldSpace = false;
         var gradient = positionLine.colorGradient;
@@ -133,6 +141,158 @@ public class CatchPath : MonoBehaviour
         toggle.navigation = new Navigation { mode = Navigation.Mode.None };
         toggle.SetIsOnWithoutNotify(positionLine.enabled);
         toggle.onValueChanged.AddListener(show => positionLine.enabled = show);
+    }
+
+    private RectTransform CreatePlaybackList(Transform canvas, string heading, float topOffset)
+    {
+        var panel = new GameObject(heading, typeof(RectTransform), typeof(Image), typeof(ScrollRect));
+        panel.transform.SetParent(canvas, false);
+        var panelRect = (RectTransform)panel.transform;
+        panelRect.anchorMin = panelRect.anchorMax = panelRect.pivot = Vector2.one;
+        panelRect.anchoredPosition = new Vector2(-20f, topOffset);
+        panelRect.sizeDelta = new Vector2(240f, 190f);
+        panel.GetComponent<Image>().color = new Color(0.12f, 0.16f, 0.21f, 0.95f);
+
+        var titleObject = new GameObject("Title", typeof(RectTransform), typeof(TextMeshProUGUI));
+        titleObject.transform.SetParent(panelRect, false);
+        var title = titleObject.GetComponent<TextMeshProUGUI>();
+        title.rectTransform.anchorMin = new Vector2(0f, 1f);
+        title.rectTransform.anchorMax = new Vector2(1f, 1f);
+        title.rectTransform.offsetMin = new Vector2(10f, -32f);
+        title.rectTransform.offsetMax = new Vector2(-10f, -6f);
+        title.text = heading;
+        title.fontSize = 17f;
+        title.raycastTarget = false;
+
+        var viewportObject = new GameObject("Viewport", typeof(RectTransform), typeof(RectMask2D));
+        viewportObject.transform.SetParent(panelRect, false);
+        var viewport = (RectTransform)viewportObject.transform;
+        viewport.anchorMin = Vector2.zero;
+        viewport.anchorMax = Vector2.one;
+        viewport.offsetMin = new Vector2(10f, 8f);
+        viewport.offsetMax = new Vector2(-10f, -34f);
+
+        var content = new GameObject("Events", typeof(RectTransform),
+            typeof(VerticalLayoutGroup), typeof(ContentSizeFitter));
+        content.transform.SetParent(viewport, false);
+        var entries = (RectTransform)content.transform;
+        entries.anchorMin = new Vector2(0f, 1f);
+        entries.anchorMax = Vector2.one;
+        entries.pivot = new Vector2(0.5f, 1f);
+        entries.anchoredPosition = Vector2.zero;
+        entries.sizeDelta = Vector2.zero;
+
+        var layout = content.GetComponent<VerticalLayoutGroup>();
+        layout.childForceExpandHeight = false;
+        layout.spacing = 3f;
+        content.GetComponent<ContentSizeFitter>().verticalFit = ContentSizeFitter.FitMode.PreferredSize;
+
+        var scroll = panel.GetComponent<ScrollRect>();
+        scroll.viewport = viewport;
+        scroll.content = entries;
+        scroll.horizontal = false;
+        scroll.movementType = ScrollRect.MovementType.Clamped;
+        scroll.scrollSensitivity = 20f;
+        return entries;
+    }
+
+    private void RecordPlaybackEvents(int index)
+    {
+        if (accelerationBySample == null)
+            return;
+
+        var sample = accelerationBySample[index];
+        if (index > 0 &&
+            accelerationBySample[index - 1].Magnitude > nearZeroThreshold &&
+            sample.Magnitude <= nearZeroThreshold)
+        {
+            AddPlaybackEvent(index, System.FormattableString.Invariant($"Magnitude {sample.Magnitude:0.000}"));
+        }
+
+        float ax = sample.Direction.x;
+        if (ax == 0f)
+            return;
+
+        int sign = ax > 0f ? 1 : -1;
+        if (previousAccelerationXSign != 0 && sign != previousAccelerationXSign)
+            AddPlaybackEvent(index, "Changes direction");
+
+        previousAccelerationXSign = sign;
+    }
+
+    private void AddPlaybackEvent(int index, string message)
+    {
+        double seconds = (timeline[index].Time - timeline[0].Time) / 1000.0;
+        var entryObject = new GameObject("Playback event", typeof(RectTransform), typeof(TextMeshProUGUI));
+        entryObject.transform.SetParent(playbackEventEntries, false);
+        var entry = entryObject.GetComponent<TextMeshProUGUI>();
+        entry.text = System.FormattableString.Invariant($"{seconds:0.000} s   ·   {message}");
+        entry.fontSize = 16f;
+        entry.raycastTarget = false;
+    }
+
+    private void ClearPlaybackEvents()
+    {
+        previousAccelerationXSign = 0;
+        for (int i = playbackEventEntries.childCount - 1; i >= 0; i--)
+        {
+            var entry = playbackEventEntries.GetChild(i).gameObject;
+            entry.SetActive(false);
+            Destroy(entry);
+        }
+
+        playbackEventEntries.anchoredPosition = Vector2.zero;
+    }
+
+    private void RecordXVelocity(int index)
+    {
+        var current = timeline[index];
+        if (index == 0)
+        {
+            previousVelocitySampleIndex = index;
+            return;
+        }
+
+        var previous = timeline[previousVelocitySampleIndex];
+        double intervalSeconds = (current.Time - previous.Time) / 1000.0;
+        if (intervalSeconds <= 0)
+            return;
+
+        double vx = (current.Value.x - previous.Value.x) / intervalSeconds;
+        double timeSeconds = (current.Time - timeline[0].Time) / 1000.0;
+        previousVelocitySampleIndex = index;
+
+        const int historyLimit = 100;
+        TMP_Text entry;
+        if (xVelocityEntries.childCount < historyLimit)
+        {
+            var entryObject = new GameObject("X velocity sample", typeof(RectTransform), typeof(TextMeshProUGUI));
+            entryObject.transform.SetParent(xVelocityEntries, false);
+            entry = entryObject.GetComponent<TextMeshProUGUI>();
+            entry.fontSize = 16f;
+            entry.raycastTarget = false;
+        }
+        else
+        {
+            entry = xVelocityEntries.GetChild(historyLimit - 1).GetComponent<TMP_Text>();
+        }
+
+        entry.transform.SetAsFirstSibling();
+        entry.text = System.FormattableString.Invariant($"{timeSeconds:0.000} s   ·   {vx:+0.000;-0.000;0.000}");
+    }
+
+    private void ResetXVelocity()
+    {
+        previousVelocitySampleIndex = 0;
+        for (int i = xVelocityEntries.childCount - 1; i >= 0; i--)
+        {
+            var entry = xVelocityEntries.GetChild(i);
+            entry.gameObject.SetActive(false);
+            entry.SetParent(null, false);
+            Destroy(entry.gameObject);
+        }
+
+        xVelocityEntries.anchoredPosition = Vector2.zero;
     }
 
     private void CreateBallMarker()
@@ -252,6 +412,8 @@ public class CatchPath : MonoBehaviour
                 visibleCount = 0;
                 positionLine.positionCount = 0;
                 ballMarker.enabled = false;
+                ClearPlaybackEvents();
+                ResetXVelocity();
             }
 
             if (visibleCount == 0)
@@ -281,6 +443,11 @@ public class CatchPath : MonoBehaviour
             int previousCount = visibleCount;
             visibleCount = nextCount;
             UpdatePositionLine(previousCount);
+            for (int index = previousCount; index < nextCount; index++)
+            {
+                RecordPlaybackEvents(index);
+                RecordXVelocity(index);
+            }
         }
 
         if (visibleCount == timeline.Length)
@@ -303,8 +470,8 @@ public class CatchPath : MonoBehaviour
             return;
         }
 
-        Vector2 acceleration = accelerationBySample[visibleCount - 1];
-        if (acceleration.sqrMagnitude == 0f)
+        var (direction, magnitude) = accelerationBySample[visibleCount - 1];
+        if (direction.sqrMagnitude == 0f || magnitude <= 0f)
         {
             HideArrow();
             return;
@@ -313,9 +480,9 @@ public class CatchPath : MonoBehaviour
         if (accelerationArrow == null)
             CreateArrow();
 
-        float angle = Mathf.Atan2(acceleration.y, acceleration.x) * Mathf.Rad2Deg;
+        float angle = Mathf.Atan2(direction.y, direction.x) * Mathf.Rad2Deg;
         accelerationArrow.localRotation = Quaternion.Euler(0f, 0f, angle);
-        accelerationArrow.localScale = Vector3.one * arrowLength;
+        accelerationArrow.localScale = Vector3.one * (arrowLength * magnitude);
         accelerationArrow.gameObject.SetActive(true);
     }
 
@@ -374,6 +541,7 @@ public class CatchPath : MonoBehaviour
 
     private void RefreshPath()
     {
+        ResetXVelocity();
         drawnSamples = samples;
         drawnScale = pathScale;
         positionLine.positionCount = 0;
@@ -386,7 +554,7 @@ public class CatchPath : MonoBehaviour
         isPlaying = false;
         timeline = drawnSamples != null
             ? ReadTimeline(drawnSamples)
-            : System.Array.Empty<(double, Vector2)>();
+            : System.Array.Empty<(double, Vector2, float)>();
         RefreshAcceleration();
 
         if (accelerationArrow != null)
@@ -396,12 +564,13 @@ public class CatchPath : MonoBehaviour
 
     private void RefreshAcceleration()
     {
+        ClearPlaybackEvents();
         loadedAccelerationSamples = accelerationSamples;
         accelerationBySample = null;
         if (accelerationSamples == null || timeline.Length == 0)
             return;
 
-        var acceleration = ReadTimeline(accelerationSamples);
+        var acceleration = ReadTimeline(accelerationSamples, readMagnitude: true);
         if (acceleration.Length != timeline.Length ||
             acceleration.Where((sample, index) => sample.Time != timeline[index].Time).Any())
         {
@@ -409,16 +578,16 @@ public class CatchPath : MonoBehaviour
             return;
         }
 
-        accelerationBySample = acceleration.Select(sample => sample.Value).ToArray();
+        accelerationBySample = acceleration.Select(sample => (sample.Value, sample.Magnitude)).ToArray();
     }
 
-    private (double Time, Vector2 Value)[] ReadTimeline(TextAsset source)
+    private (double Time, Vector2 Value, float Magnitude)[] ReadTimeline(TextAsset source, bool readMagnitude = false)
     {
-        var catchSamples = new List<(double Time, Vector2 Value)>();
+        var catchSamples = new List<(double Time, Vector2 Value, float Magnitude)>();
         foreach (string row in source.text.Split('\n'))
         {
             string[] fields = row.TrimEnd('\r').Split(',');
-            if (fields.Length != 5 ||
+            if ((fields.Length != 5 && (!readMagnitude || fields.Length != 6)) ||
                 !int.TryParse(fields[0], out int id) ||
                 id != catchId)
                 continue;
@@ -427,7 +596,19 @@ public class CatchPath : MonoBehaviour
             var position = new Vector2(
                 float.Parse(fields[2], CultureInfo.InvariantCulture),
                 float.Parse(fields[3], CultureInfo.InvariantCulture));
-            catchSamples.Add((time, position));
+            float magnitude = 0f;
+            if (readMagnitude)
+            {
+                if (fields.Length == 6)
+                    magnitude = float.Parse(fields[5], CultureInfo.InvariantCulture);
+                else
+                {
+                    float az = float.Parse(fields[4], CultureInfo.InvariantCulture);
+                    magnitude = Mathf.Sqrt(position.sqrMagnitude + az * az);
+                }
+            }
+
+            catchSamples.Add((time, position, magnitude));
         }
 
         return catchSamples.OrderBy(sample => sample.Time).ToArray();
