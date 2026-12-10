@@ -43,8 +43,6 @@ public class CatchPath : MonoBehaviour
     [SerializeField, Min(0.01f)] private float xVelocityFollowSpeed = 8f;
     private TMP_Text smoothedXVelocityText;
     private TMP_Text lowestYText;
-    private TMP_Text lowestYPositionWindowText;
-    private TMP_Text lowestYVelocitySumsText;
     private float displayedMinimumDistance;
     private int bounceSampleIndex = -1;
     private int lowestYSampleIndex = -1;
@@ -56,13 +54,17 @@ public class CatchPath : MonoBehaviour
     private float distanceTraveled;
     private LineRenderer positionLine;
 
-    [SerializeField, Min(0f), Tooltip("Minimum 3D jump between adjacent position readings, in metres.")]
-    private float releaseMinimumPositionChange = 0.08f;
     [SerializeField, Min(0f), Tooltip("Minimum rise above the preceding acceleration magnitude average, in sensor units.")]
     private float releaseMinimumAccelerationRise = 0.2f;
-    [SerializeField, Min(0f), Tooltip("Maximum time between the position jump and acceleration rise, in recorded milliseconds.")]
-    private float releaseSignalWindowMs = 25f;
     [SerializeField, Min(0.1f)] private float releaseSearchSeconds = 2f;
+    [SerializeField, Range(0.05f, 1f), Tooltip("Minimum sustained XZ speed as a fraction of the arc's reference speed.")]
+    private float releaseRelativeSpeed = 0.65f;
+    [SerializeField, Range(0.05f, 1f), Tooltip("Minimum increase in XZ speed as a fraction of the arc's reference speed.")]
+    private float releaseRelativeSpeedIncrease = 0.3f;
+    [SerializeField, Min(0f), Tooltip("Minimum magnitude rise above the previous five retained samples.")]
+    private float bounceMinimumMagnitudeRise = 0.2f;
+    [SerializeField, Min(0f), Tooltip("Recorded milliseconds to ignore after the release pulse.")]
+    private float bounceReleaseIgnoreMs = 75f;
 
     private MeshRenderer ballMarker;
     private TMP_Text ballMagnitudeText;
@@ -72,10 +74,10 @@ public class CatchPath : MonoBehaviour
     [SerializeField, Min(0.01f)] private float ballMagnitudeFollowSpeed = 8f;
     private float? displayedBallMagnitude;
     private MeshRenderer releaseMarker;
+    private MeshRenderer bounceMarker;
     private int releaseSampleIndex = -1;
     private int releaseAccelerationSampleIndex = -1;
-    private Rigidbody releasedBall;
-    private TMP_Text launchMagnitudeText;
+    private TMP_Text releaseMagnitudeText;
     private LineRenderer releaseDirectionLine;
     private Vector3 releaseDirectionWorld;
     [SerializeField] private bool showReleaseDirection = true;
@@ -85,14 +87,11 @@ public class CatchPath : MonoBehaviour
     [SerializeField, Min(0.01f)] private float releaseDirectionLineLength = 2f;
     [SerializeField, Min(0.01f)] private float releaseDirectionLineWidth = 0.16f;
 
-    [SerializeField, Min(0f), Tooltip("Launch impulse in newton-seconds per recorded magnitude unit.")]
-    private float releaseImpulsePerMagnitude = 20f;
 
 
     private Material ballMarkerMaterial;
     private Material releaseMarkerMaterial;
     private Material averagePointMaterial;
-    private Material releasedBallMaterial;
     [SerializeField] private bool autoFrame3D = true;
     private GameObject ownedEventSystem;
     private float drawnScale;
@@ -101,20 +100,31 @@ public class CatchPath : MonoBehaviour
     private Material arrowMaterial;
     private int[] catchIds = System.Array.Empty<int>();
 
-    [SerializeField, Min(0f), Tooltip("Distance allowance for tracking jitter, in metres.")]
-    private float teleportDistanceAllowance = 0.5f;
-    [SerializeField, Min(0f), Tooltip("Additional allowed distance per second between retained samples, in m/s.")]
-    private float teleportMaxSpeed = 80f;
+    [SerializeField, Min(0.01f), Tooltip("Hard limit on distance between retained samples, in metres.")]
+    private float teleportMaximumJump = 2f;
+    [SerializeField, Min(0.01f), Tooltip("Hard limit on implied speed between retained samples, in m/s.")]
+    private float teleportSpeedLimit = 60f;
 
     private int drawnCatchId;
-    private float loadedTeleportDistanceAllowance;
-    private float loadedTeleportMaxSpeed;
+    private float loadedTeleportMaximumJump;
+    private float loadedTeleportSpeedLimit;
     private double[] unfilteredTimes = System.Array.Empty<double>();
     private int[] retainedSampleIndices = System.Array.Empty<int>();
     private (double Time, Vector3 Value, float Magnitude)[] timeline = System.Array.Empty<(double Time, Vector3 Value, float Magnitude)>();
     private TextAsset drawnSamples;
     private TextAsset loadedAccelerationSamples;
     private (Vector3 Direction, float Magnitude)[] accelerationBySample;
+    private Texture2D accelerationGraphTexture;
+    private RawImage accelerationGraphPlot;
+    private RectTransform accelerationGraphCursor;
+    private RectTransform accelerationGraphRelease;
+    private TMP_Text accelerationGraphDuration;
+    private TMP_Text accelerationGraphStatus;
+    private TMP_Text accelerationGraphScale;
+    private int lastGraphSample = -2;
+    private int lastGraphRelease = -2;
+    private const int GraphWidth = 640;
+    private const int GraphHeight = 220;
     private int visibleCount;
     private bool isPlaying;
     private double elapsedMs;
@@ -130,7 +140,7 @@ public class CatchPath : MonoBehaviour
         canvas.GetComponent<Canvas>().renderMode = RenderMode.ScreenSpaceOverlay;
         var scaler = canvas.GetComponent<CanvasScaler>();
         scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
-        scaler.referenceResolution = new Vector2(800f, 600f);
+        scaler.referenceResolution = new Vector2(1000f, 720f);
         scaler.screenMatchMode = CanvasScaler.ScreenMatchMode.Expand;
 
         if (catchNumberText == null)
@@ -139,17 +149,18 @@ public class CatchPath : MonoBehaviour
         var trailToggle = CreateVisibilityToggle(canvas.transform, "Show trail",
             new Vector2(20f, -65f), 144f, positionLine.enabled);
         trailToggle.onValueChanged.AddListener(show => positionLine.enabled = show);
-        releaseDirectionToggle = CreateVisibilityToggle(canvas.transform, "Show launch line",
+        releaseDirectionToggle = CreateVisibilityToggle(canvas.transform, "Show release line",
             new Vector2(218f, -110f), 175f, showReleaseDirection);
         releaseDirectionToggle.onValueChanged.AddListener(show => showReleaseDirection = show);
         autoPauseToggle = CreateVisibilityToggle(canvas.transform, "Auto pause",
             new Vector2(395f, -110f), 140f, autoPauseOnDirectionSwitch);
         autoPauseToggle.onValueChanged.AddListener(pause => autoPauseOnDirectionSwitch = pause);
-        CreateLaunchMagnitudeText(canvas.transform);
+        CreateReleaseMagnitudeText(canvas.transform);
         CreateSmoothedXVelocityText(canvas.transform);
         CreateLowestYText(canvas.transform);
         playbackEventEntries = CreatePlaybackList(canvas.transform, "Playback events", -20f);
         xVelocityEntries = CreatePlaybackList(canvas.transform, "X velocity (units/s)", -220f);
+        CreateAccelerationGraph(canvas.transform);
         CreateBallMarker();
         CreateBallMagnitudeText((RectTransform)canvas.transform);
         positionLine.useWorldSpace = false;
@@ -229,19 +240,19 @@ public class CatchPath : MonoBehaviour
         return toggle;
     }
 
-    private void CreateLaunchMagnitudeText(Transform canvas)
+    private void CreateReleaseMagnitudeText(Transform canvas)
     {
-        var labelObject = new GameObject("Launch Magnitude", typeof(RectTransform), typeof(TextMeshProUGUI));
+        var labelObject = new GameObject("Release Magnitude", typeof(RectTransform), typeof(TextMeshProUGUI));
         labelObject.transform.SetParent(canvas, false);
-        launchMagnitudeText = labelObject.GetComponent<TextMeshProUGUI>();
-        var rect = launchMagnitudeText.rectTransform;
+        releaseMagnitudeText = labelObject.GetComponent<TextMeshProUGUI>();
+        var rect = releaseMagnitudeText.rectTransform;
         rect.anchorMin = rect.anchorMax = rect.pivot = new Vector2(0f, 1f);
         rect.anchoredPosition = new Vector2(176f, -65f);
         rect.sizeDelta = new Vector2(210f, 34f);
-        launchMagnitudeText.fontSize = 16f;
-        launchMagnitudeText.alignment = TextAlignmentOptions.MidlineLeft;
-        launchMagnitudeText.raycastTarget = false;
-        launchMagnitudeText.text = "Launch magnitude: —";
+        releaseMagnitudeText.fontSize = 16f;
+        releaseMagnitudeText.alignment = TextAlignmentOptions.MidlineLeft;
+        releaseMagnitudeText.raycastTarget = false;
+        releaseMagnitudeText.text = "Release magnitude: —";
     }
 
     private RectTransform CreatePlaybackList(Transform canvas, string heading, float topOffset, float rightOffset = -20f)
@@ -348,35 +359,11 @@ public class CatchPath : MonoBehaviour
         rect.sizeDelta = new Vector2(275f, 60f);
         lowestYText.fontSize = 18f;
         lowestYText.raycastTarget = false;
-
-        var sumsObject = new GameObject("Y Velocity Sums", typeof(RectTransform), typeof(TextMeshProUGUI));
-        sumsObject.transform.SetParent(canvas, false);
-        lowestYVelocitySumsText = sumsObject.GetComponent<TextMeshProUGUI>();
-        var sumsRect = lowestYVelocitySumsText.rectTransform;
-        sumsRect.anchorMin = sumsRect.anchorMax = sumsRect.pivot = new Vector2(0f, 1f);
-        sumsRect.anchoredPosition = new Vector2(20f, -225f);
-        sumsRect.sizeDelta = new Vector2(275f, 65f);
-        lowestYVelocitySumsText.fontSize = 16f;
-        lowestYVelocitySumsText.raycastTarget = false;
-
-        var positionWindowObject = new GameObject("Y Positions Around Lowest Y",
-            typeof(RectTransform), typeof(TextMeshProUGUI));
-        positionWindowObject.transform.SetParent(canvas, false);
-        lowestYPositionWindowText = positionWindowObject.GetComponent<TextMeshProUGUI>();
-        var positionWindowRect = lowestYPositionWindowText.rectTransform;
-        positionWindowRect.anchorMin = positionWindowRect.anchorMax = positionWindowRect.pivot = new Vector2(0f, 1f);
-        positionWindowRect.anchoredPosition = new Vector2(20f, -290f);
-        positionWindowRect.sizeDelta = new Vector2(275f, 300f);
-        lowestYPositionWindowText.enableAutoSizing = true;
-        lowestYPositionWindowText.fontSizeMin = 12f;
-        lowestYPositionWindowText.fontSizeMax = 16f;
-        lowestYPositionWindowText.raycastTarget = false;
     }
 
     private void RefreshLowestY()
     {
         displayedMinimumDistance = minimumDirectionSwitchDistance;
-        bounceSampleIndex = -1;
         float traveled = 0f;
         int lowestIndex = -1;
         for (int i = 0; i < timeline.Length; i++)
@@ -384,8 +371,10 @@ public class CatchPath : MonoBehaviour
             if (i > 0)
                 traveled += Vector3.Distance(timeline[i - 1].Value, timeline[i].Value);
 
-            if (traveled >= displayedMinimumDistance &&
-                (lowestIndex < 0 || timeline[i].Value.y < timeline[lowestIndex].Value.y))
+            if (traveled < displayedMinimumDistance)
+                continue;
+
+            if (lowestIndex < 0 || timeline[i].Value.y < timeline[lowestIndex].Value.y)
                 lowestIndex = i;
         }
 
@@ -400,73 +389,14 @@ public class CatchPath : MonoBehaviour
             lowestYText.text = timeline.Length == 0
                 ? "Lowest Y after minimum distance\nNo samples"
                 : "Lowest Y after minimum distance\nDistance not reached";
-            lowestYPositionWindowText.text = string.Empty;
-            lowestYVelocitySumsText.text = "bounce: false";
-            return;
         }
-
-        var lowest = timeline[lowestIndex];
-        double seconds = (lowest.Time - timeline[0].Time) / 1000.0;
-        lowestYText.text = System.FormattableString.Invariant(
-            $"Lowest Y after minimum distance\n{lowest.Value.y:0.00000} m at {seconds:0.000} s");
-        RefreshLowestYDetails(lowestIndex);
-    }
-
-    private void RefreshLowestYDetails(int lowestIndex)
-    {
-        const int samplesOnEachSide = 5;
-        const int samplesToDisplayAfterLowest = 10;
-        int first = Mathf.Max(0, lowestIndex - samplesOnEachSide);
-        int last = Mathf.Min(timeline.Length - 1, lowestIndex + samplesToDisplayAfterLowest);
-        int previous = Mathf.Max(0, first - 1);
-        while (previous > 0 && timeline[previous - 1].Time == timeline[previous].Time)
-            previous--;
-
-        double beforeSum = 0;
-        double afterSum = 0;
-        int beforeCount = 0;
-        int afterCount = 0;
-        var text = new System.Text.StringBuilder("Samples around lowest Y\nTime (s)<pos=82px>Y (m)<pos=162px>Magnitude");
-        for (int i = first; i <= last; i++)
+        else
         {
-            double seconds = (timeline[i].Time - timeline[0].Time) / 1000.0;
-            if (TryGetAxisVelocity(i, previous, vertical: true, out double velocity))
-            {
-                previous = i;
-                if (i < lowestIndex)
-                {
-                    beforeSum += velocity;
-                    beforeCount++;
-                }
-                else if (i > lowestIndex && i <= lowestIndex + samplesOnEachSide)
-                {
-                    afterSum += velocity;
-                    afterCount++;
-                }
-            }
-
-            text.AppendLine();
-            if (i == lowestIndex)
-                text.Append("<b>* ");
-
-            string magnitude = accelerationBySample != null
-                ? accelerationBySample[i].Magnitude.ToString("0.000", CultureInfo.InvariantCulture)
-                : "—";
-            text.Append(System.FormattableString.Invariant(
-                $"{seconds:0.000}<pos=82px>{timeline[i].Value.y:0.00000}<pos=162px>{magnitude}"));
-            if (i == lowestIndex)
-                text.Append("</b>");
+            var lowest = timeline[lowestIndex];
+            double seconds = (lowest.Time - timeline[0].Time) / 1000.0;
+            lowestYText.text = System.FormattableString.Invariant(
+                $"Lowest Y after minimum distance\n{lowest.Value.y:0.00000} m at {seconds:0.000} s");
         }
-
-        bool isBounce = beforeCount > 0 && afterCount > 0 && beforeSum < 0 && afterSum > 0;
-        if (isBounce)
-            bounceSampleIndex = lowestIndex;
-
-        lowestYPositionWindowText.text = text.ToString();
-        string before = beforeCount > 0 ? beforeSum.ToString("+0.000;-0.000;0.000", CultureInfo.InvariantCulture) : "—";
-        string after = afterCount > 0 ? afterSum.ToString("+0.000;-0.000;0.000", CultureInfo.InvariantCulture) : "—";
-        lowestYVelocitySumsText.text =
-            $"Y velocity sums (m/s)<pos=168px>bounce: {(isBounce ? "true" : "false")}\nBefore ({beforeCount}/{samplesOnEachSide}): {before}\nAfter ({afterCount}/{samplesOnEachSide}): {after}";
     }
 
     private bool TryGetAxisVelocity(int index, int previousIndex, bool vertical, out double velocity)
@@ -561,8 +491,9 @@ public class CatchPath : MonoBehaviour
         ClearAveragePoints();
         distanceTraveled = 0f;
         releaseSampleIndex = -1;
+        bounceSampleIndex = -1;
         releaseAccelerationSampleIndex = -1;
-        DestroyReleasedBall();
+        ClearReleaseDiagnostics();
         releaseMarker.enabled = false;
         targetXVelocity = null;
         displayedBallMagnitude = null;
@@ -581,35 +512,223 @@ public class CatchPath : MonoBehaviour
         xVelocityEntries.anchoredPosition = Vector2.zero;
     }
 
+    private void CreateAccelerationGraph(Transform canvas)
+    {
+        var panel = new GameObject("Acceleration Timeline", typeof(RectTransform), typeof(Image));
+        panel.transform.SetParent(canvas, false);
+        var rect = (RectTransform)panel.transform;
+        rect.anchorMin = rect.anchorMax = rect.pivot = new Vector2(1f, 0f);
+        rect.anchoredPosition = new Vector2(-20f, 20f);
+        rect.sizeDelta = new Vector2(430f, 270f);
+        var background = panel.GetComponent<Image>();
+        background.color = new Color(0.08f, 0.11f, 0.15f, 0.96f);
+        background.raycastTarget = false;
+
+        CreateGraphText(rect, "Acceleration and magnitude", 12f, 10f, 260f, 20f, 16f);
+        accelerationGraphStatus = CreateGraphText(rect, "", 273f, 10f, 145f, 20f, 14f);
+        accelerationGraphStatus.alignment = TextAlignmentOptions.TopRight;
+        CreateGraphText(rect,
+            "<color=#FFC857>Magnitude</color>   <color=#FF747D>AX</color>   <color=#72E0AC>AY</color>   <color=#72B7FF>AZ</color>   <color=#F787CE>Release</color>",
+            12f, 35f, 405f, 20f, 14f);
+        accelerationGraphScale = CreateGraphText(rect, "", 12f, 246f, 170f, 18f, 12f);
+        accelerationGraphDuration = CreateGraphText(rect, "", 204f, 246f, 214f, 18f, 12f);
+        accelerationGraphDuration.alignment = TextAlignmentOptions.TopRight;
+
+        var plot = new GameObject("Recorded Samples", typeof(RectTransform), typeof(RawImage));
+        plot.transform.SetParent(rect, false);
+        accelerationGraphPlot = plot.GetComponent<RawImage>();
+        accelerationGraphPlot.raycastTarget = false;
+        var plotRect = accelerationGraphPlot.rectTransform;
+        plotRect.anchorMin = Vector2.zero;
+        plotRect.anchorMax = Vector2.one;
+        plotRect.offsetMin = new Vector2(12f, 28f);
+        plotRect.offsetMax = new Vector2(-12f, -58f);
+
+        accelerationGraphTexture = new Texture2D(GraphWidth, GraphHeight, TextureFormat.RGBA32, false)
+        {
+            name = "Acceleration Graph",
+            filterMode = FilterMode.Point,
+            wrapMode = TextureWrapMode.Clamp
+        };
+        accelerationGraphPlot.texture = accelerationGraphTexture;
+        accelerationGraphRelease = CreateGraphMarker(plotRect, "Release", new Color(0.97f, 0.53f, 0.81f));
+        accelerationGraphCursor = CreateGraphMarker(plotRect, "Playback Cursor", Color.white);
+    }
+
+    private TMP_Text CreateGraphText(Transform panel, string caption, float left, float top, float width,
+        float height, float fontSize)
+    {
+        var obj = new GameObject("Graph Label", typeof(RectTransform), typeof(TextMeshProUGUI));
+        obj.transform.SetParent(panel, false);
+        var text = obj.GetComponent<TextMeshProUGUI>();
+        var rect = text.rectTransform;
+        rect.anchorMin = rect.anchorMax = rect.pivot = new Vector2(0f, 1f);
+        rect.anchoredPosition = new Vector2(left, -top);
+        rect.sizeDelta = new Vector2(width, height);
+        text.fontSize = fontSize;
+        text.text = caption;
+        text.raycastTarget = false;
+        return text;
+    }
+
+    private RectTransform CreateGraphMarker(Transform parent, string label, Color color)
+    {
+        var obj = new GameObject(label, typeof(RectTransform), typeof(Image));
+        obj.transform.SetParent(parent, false);
+        var image = obj.GetComponent<Image>();
+        image.color = color;
+        image.raycastTarget = false;
+        var rect = image.rectTransform;
+        rect.anchorMin = Vector2.zero;
+        rect.anchorMax = Vector2.up;
+        rect.sizeDelta = new Vector2(2f, 0f);
+        rect.anchoredPosition = Vector2.zero;
+        obj.SetActive(false);
+        return rect;
+    }
+
+    private void DrawAccelerationGraph()
+    {
+        lastGraphSample = lastGraphRelease = -2;
+        bool hasData = accelerationBySample != null && accelerationBySample.Length > 0;
+        accelerationGraphPlot.enabled = hasData;
+        accelerationGraphScale.text = string.Empty;
+        accelerationGraphDuration.text = string.Empty;
+        if (!hasData)
+            return;
+
+        float range = 0.1f;
+        foreach (var sample in accelerationBySample)
+        {
+            range = Mathf.Max(range, Mathf.Abs(sample.Direction.x), Mathf.Abs(sample.Direction.y),
+                Mathf.Abs(sample.Direction.z), sample.Magnitude);
+        }
+
+        var pixels = new Color32[GraphWidth * GraphHeight];
+        Color32 surface = new Color32(19, 27, 38, 255);
+        Color32 grid = new Color32(43, 55, 71, 255);
+        for (int y = 0; y < GraphHeight; y++)
+        {
+            for (int x = 0; x < GraphWidth; x++)
+            {
+                bool isGrid = y == GraphHeight / 4 || y == GraphHeight / 2 || y == GraphHeight * 3 / 4 ||
+                    x % (GraphWidth / 4) == 0;
+                pixels[y * GraphWidth + x] = isGrid ? grid : surface;
+            }
+        }
+
+        Color32[] colors =
+        {
+            new Color32(255, 116, 125, 255), new Color32(114, 224, 172, 255),
+            new Color32(114, 183, 255, 255), new Color32(255, 200, 87, 255)
+        };
+        for (int channel = 0; channel < colors.Length; channel++)
+        {
+            int previousX = 0;
+            int previousY = GraphY(0, channel, range);
+            pixels[previousY * GraphWidth] = colors[channel];
+            for (int i = 1; i < accelerationBySample.Length; i++)
+            {
+                int x = Mathf.RoundToInt(GraphTimeFraction(i) * (GraphWidth - 1));
+                int y = GraphY(i, channel, range);
+                DrawGraphSegment(pixels, previousX, previousY, x, y, colors[channel]);
+                previousX = x;
+                previousY = y;
+            }
+        }
+
+        accelerationGraphTexture.SetPixels32(pixels);
+        accelerationGraphTexture.Apply();
+        double duration = (timeline[timeline.Length - 1].Time - timeline[0].Time) / 1000.0;
+        accelerationGraphScale.text = System.FormattableString.Invariant($"Scale ±{range:0.00} sensor units");
+        accelerationGraphDuration.text = System.FormattableString.Invariant($"0 to {duration:0.000} s recorded");
+    }
+
+    private int GraphY(int index, int channel, float range)
+    {
+        var sample = accelerationBySample[index];
+        float value = channel == 3 ? sample.Magnitude : sample.Direction[channel];
+        return Mathf.RoundToInt((0.5f + 0.5f * Mathf.Clamp(value / range, -1f, 1f)) * (GraphHeight - 1));
+    }
+
+    private void DrawGraphSegment(Color32[] pixels, int x0, int y0, int x1, int y1, Color32 color)
+    {
+        int steps = Mathf.Max(Mathf.Abs(x1 - x0), Mathf.Abs(y1 - y0));
+        for (int i = 0; i <= steps; i++)
+        {
+            float t = steps > 0 ? (float)i / steps : 0f;
+            int x = Mathf.RoundToInt(Mathf.Lerp(x0, x1, t));
+            int y = Mathf.RoundToInt(Mathf.Lerp(y0, y1, t));
+            pixels[y * GraphWidth + x] = color;
+        }
+    }
+
+    private float GraphTimeFraction(int index)
+    {
+        double first = timeline[0].Time;
+        double duration = timeline[timeline.Length - 1].Time - first;
+        return duration > 0 ? Mathf.Clamp01((float)((timeline[index].Time - first) / duration)) : 0f;
+    }
+
+    private void UpdateAccelerationGraphMarkers()
+    {
+        bool hasData = accelerationGraphPlot.enabled;
+        int sample = hasData ? visibleCount - 1 : -1;
+        int release = hasData ? releaseSampleIndex : -1;
+        if (sample != lastGraphSample)
+        {
+            SetGraphMarker(accelerationGraphCursor, sample);
+            accelerationGraphStatus.text = !hasData ? "No aligned data" : sample < 0 ? "Ready" :
+                System.FormattableString.Invariant($"At {(timeline[sample].Time - timeline[0].Time) / 1000.0:0.000} s");
+            lastGraphSample = sample;
+        }
+
+        if (release != lastGraphRelease)
+        {
+            SetGraphMarker(accelerationGraphRelease, release);
+            lastGraphRelease = release;
+        }
+    }
+
+    private void SetGraphMarker(RectTransform marker, int index)
+    {
+        marker.gameObject.SetActive(index >= 0);
+        if (index < 0)
+            return;
+
+        float x = GraphTimeFraction(index);
+        marker.anchorMin = new Vector2(x, 0f);
+        marker.anchorMax = new Vector2(x, 1f);
+        marker.anchoredPosition = Vector2.zero;
+    }
+
     private void CreateBallMarker()
     {
         var shader = Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard");
         ballMarkerMaterial = new Material(shader) { color = Color.white };
         releaseMarkerMaterial = new Material(shader) { color = Color.red };
         averagePointMaterial = new Material(shader) { color = new Color(0.8f, 0.45f, 1f) };
-        releasedBallMaterial = new Material(shader) { color = new Color(0.25f, 0.85f, 1f) };
 
-        ballMarker = CreateSphere("Ball", ballMarkerMaterial, physical: false).GetComponent<MeshRenderer>();
-        releaseMarker = CreateSphere("Estimated Release Marker", releaseMarkerMaterial, physical: false)
+        ballMarker = CreateSphere("Ball", ballMarkerMaterial).GetComponent<MeshRenderer>();
+        releaseMarker = CreateSphere("Estimated Release Marker", releaseMarkerMaterial)
             .GetComponent<MeshRenderer>();
+        bounceMarker = CreateSphere("Magnitude Bounce Marker", releaseMarkerMaterial)
+            .GetComponent<MeshRenderer>();
+        bounceMarker.enabled = false;
         ballMarker.enabled = false;
         releaseMarker.enabled = false;
     }
 
-    private GameObject CreateSphere(string label, Material material, bool physical)
+    private GameObject CreateSphere(string label, Material material)
     {
         var sphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
         sphere.name = label;
         sphere.layer = gameObject.layer;
+        sphere.transform.SetParent(transform, false);
         sphere.GetComponent<MeshRenderer>().sharedMaterial = material;
-        if (!physical)
-        {
-            sphere.transform.SetParent(transform, false);
-            var collider = sphere.GetComponent<SphereCollider>();
-            collider.enabled = false;
-            Destroy(collider);
-        }
-
+        var collider = sphere.GetComponent<SphereCollider>();
+        collider.enabled = false;
+        Destroy(collider);
         return sphere;
     }
 
@@ -743,12 +862,13 @@ public class CatchPath : MonoBehaviour
         }
 
         if (samples != drawnSamples || catchId != drawnCatchId ||
-            teleportDistanceAllowance != loadedTeleportDistanceAllowance || teleportMaxSpeed != loadedTeleportMaxSpeed)
+            teleportMaximumJump != loadedTeleportMaximumJump || teleportSpeedLimit != loadedTeleportSpeedLimit)
             RefreshPath();
         else if (accelerationSamples != loadedAccelerationSamples)
         {
             RefreshAcceleration();
-            RefreshLowestY();
+            DrawAccelerationGraph();
+            bounceSampleIndex = FindBounceMagnitudePeak();
         }
 
         if (displayedMinimumDistance != minimumDirectionSwitchDistance)
@@ -791,6 +911,7 @@ public class CatchPath : MonoBehaviour
             {
                 playbackStepMs = stepTime * 1000.0;
                 releaseSampleIndex = FindReleaseSample();
+                bounceSampleIndex = FindBounceMagnitudePeak();
             }
 
             playbackStartedAt = Time.unscaledTimeAsDouble - elapsedMs / 1000.0;
@@ -809,7 +930,9 @@ public class CatchPath : MonoBehaviour
         double firstSampleTime = timeline[0].Time;
         int nextCount = visibleCount;
         while (nextCount < timeline.Length &&
-               (playbackStepMs > 0 ? nextCount * playbackStepMs : timeline[nextCount].Time - firstSampleTime) <= elapsedMs)
+               (playbackStepMs > 0
+                   ? retainedSampleIndices[nextCount] * playbackStepMs
+                   : timeline[nextCount].Time - firstSampleTime) <= elapsedMs)
             nextCount++;
 
         if (nextCount != visibleCount)
@@ -821,7 +944,7 @@ public class CatchPath : MonoBehaviour
             {
                 releaseMarker.enabled = true;
                 AddPlaybackEvent(releaseSampleIndex, "Estimated release");
-                LaunchReleasedBall(releaseSampleIndex);
+                ShowReleaseDiagnostics(releaseSampleIndex);
             }
 
             if (bounceSampleIndex >= previousCount && bounceSampleIndex < nextCount)
@@ -848,7 +971,7 @@ public class CatchPath : MonoBehaviour
             if (PurplePointsTooClose(position, point.Position))
                 return;
         }
-        var marker = CreateSphere("Average Position", averagePointMaterial, physical: false);
+        var marker = CreateSphere("Average Position", averagePointMaterial);
         marker.transform.localPosition = position * drawnScale;
         marker.transform.localScale = Vector3.one * averagePointDiameter;
         averagePoints.Add((marker.transform, position));
@@ -897,98 +1020,178 @@ public class CatchPath : MonoBehaviour
             positionLine.SetPosition(i, timeline[i].Value * drawnScale);
     }
 
-    private int FindReleaseSample()
+    private int FindBounceMagnitudePeak()
     {
-        releaseAccelerationSampleIndex = -1;
-        if (accelerationBySample == null || timeline.Length == 0)
+        if (releaseSampleIndex < 0 || accelerationBySample == null)
             return -1;
 
-        const int baselineSteps = 5;
-        const int followThroughSteps = 4;
-        int end = bounceSampleIndex >= 0 ? bounceSampleIndex : timeline.Length;
-        double searchEnd = timeline[0].Time + releaseSearchSeconds * 1000.0;
+        const int baselineSamples = 5;
+        int releasePulse = releaseAccelerationSampleIndex;
+        int skipThrough = Mathf.Max(releaseSampleIndex, releasePulse);
+        double earliestBounce = timeline[skipThrough].Time + bounceReleaseIgnoreMs;
 
-        for (int i = baselineSteps + 1;
-             i + followThroughSteps < end && timeline[i].Time <= searchEnd;
-             i++)
+        float settledLevel = 0f;
+        bool releaseSettled = releasePulse < 0;
+        if (!releaseSettled)
         {
-            if (timeline[i].Time <= timeline[i - 1].Time)
-                continue;
+            float releaseBaseline = 0f;
+            for (int i = releasePulse - baselineSamples; i < releasePulse; i++)
+                releaseBaseline += accelerationBySample[i].Magnitude;
 
-            Vector3 jump = timeline[i].Value - timeline[i - 1].Value;
-            float jumpDistance = jump.magnitude;
-            if (jumpDistance <= 0f || jumpDistance < releaseMinimumPositionChange)
-                continue;
-
-            float earlierDistance = 0f;
-            for (int j = i - baselineSteps; j < i; j++)
-                earlierDistance += Vector3.Distance(timeline[j].Value, timeline[j - 1].Value);
-
-            if (jumpDistance < 2f * earlierDistance / baselineSteps)
-                continue;
-
-            Vector3 followThrough = timeline[i + followThroughSteps].Value - timeline[i].Value;
-            if (Vector3.Dot(followThrough, jump.normalized) < jumpDistance * 0.5f)
-                continue;
-
-            double candidateTime = timeline[i].Time;
-            int sample = i;
-            while (sample > baselineSteps && candidateTime - timeline[sample - 1].Time <= releaseSignalWindowMs)
-                sample--;
-
-            int strongestSample = -1;
-            float strongestRise = 0f;
-            for (; sample < end && timeline[sample].Time - candidateTime <= releaseSignalWindowMs; sample++)
+            settledLevel = Mathf.Lerp(releaseBaseline / baselineSamples,
+                accelerationBySample[releasePulse].Magnitude, 0.5f);
+        }
+        for (int i = skipThrough + 1; i + 1 < accelerationBySample.Length; i++)
+        {
+            float magnitude = accelerationBySample[i].Magnitude;
+            if (!releaseSettled)
             {
-                float earlierMagnitude = 0f;
-                for (int j = sample - baselineSteps; j < sample; j++)
-                    earlierMagnitude += accelerationBySample[j].Magnitude;
-
-                float rise = accelerationBySample[sample].Magnitude - earlierMagnitude / baselineSteps;
-                if (rise > strongestRise && rise >= releaseMinimumAccelerationRise)
-                {
-                    strongestRise = rise;
-                    strongestSample = sample;
-                }
+                releaseSettled = magnitude <= settledLevel;
+                continue;
             }
 
-            if (strongestSample >= 0)
-            {
-                releaseAccelerationSampleIndex = strongestSample;
+            if (timeline[i].Time < earliestBounce ||
+                magnitude <= accelerationBySample[i - 1].Magnitude ||
+                magnitude < accelerationBySample[i + 1].Magnitude)
+                continue;
+
+            float baseline = 0f;
+            for (int j = i - baselineSamples; j < i; j++)
+                baseline += accelerationBySample[j].Magnitude;
+
+            if (magnitude - baseline / baselineSamples >= bounceMinimumMagnitudeRise)
                 return i;
-            }
         }
 
         return -1;
     }
 
-    private void LaunchReleasedBall(int index)
+    private int FindReleaseSample()
     {
-        if (accelerationBySample == null || releaseAccelerationSampleIndex < 0)
-            return;
+        releaseAccelerationSampleIndex = -1;
+        if (timeline.Length < 4)
+            return -1;
 
-        DestroyReleasedBall();
-        var origin = timeline[index];
-        Vector3 direction = EstimateReleasedBallDirection(index);
-        float magnitude = accelerationBySample[releaseAccelerationSampleIndex].Magnitude;
+        const double windowMs = 35;
+        int arcEnd = lowestYSampleIndex > 0 ? lowestYSampleIndex : timeline.Length - 1;
+        var arcSpeeds = new List<float>();
+        for (int i = 0; i < arcEnd; i++)
+        {
+            int end = FindSampleAfterWindow(i, windowMs, arcEnd);
+            if (end >= 0)
+                arcSpeeds.Add(HorizontalSpeed(i, end));
+        }
 
-        var ball = CreateSphere("Released Physics Ball", releasedBallMaterial, physical: true);
-        releaseMarker.transform.localPosition = origin.Value * drawnScale;
-        ball.transform.position = releaseMarker.transform.position;
-        ball.transform.localScale = Vector3.one * ballDiameter;
-        ball.layer = gameObject.layer;
+        if (arcSpeeds.Count == 0)
+            return -1;
 
-        releasedBall = ball.AddComponent<Rigidbody>();
-        releasedBall.isKinematic = true;
-        releasedBall.position = releaseMarker.transform.position;
-        Vector3 impulse = transform.TransformDirection(direction) * (magnitude * releaseImpulsePerMagnitude);
-        DrawReleaseDirection(releasedBall.position, impulse);
-        StartCoroutine(ApplyReleaseImpulseNextFrame(releasedBall, impulse, magnitude));
+        arcSpeeds.Sort();
+        float referenceSpeed = arcSpeeds[Mathf.FloorToInt((arcSpeeds.Count - 1) * 0.75f)];
+        if (referenceSpeed <= 0.01f)
+            return -1;
+
+        double searchEnd = timeline[0].Time + releaseSearchSeconds * 1000.0;
+        for (int i = 1; i < arcEnd && timeline[i].Time <= searchEnd; i++)
+        {
+            int middle = FindSampleAfterWindow(i, windowMs, arcEnd);
+            int end = middle >= 0 ? FindSampleAfterWindow(middle, windowMs, arcEnd) : -1;
+            if (end < 0)
+                continue;
+
+            float speed = Mathf.Min(HorizontalSpeed(i, middle), HorizontalSpeed(middle, end));
+            if (speed < referenceSpeed * releaseRelativeSpeed ||
+                Vector2.Dot(HorizontalDisplacement(i, middle).normalized,
+                    HorizontalDisplacement(middle, end).normalized) < 0.5f)
+                continue;
+
+            int before = i - 1;
+            while (before > 0 && timeline[i].Time - timeline[before].Time < windowMs)
+                before--;
+            double priorDuration = timeline[i].Time - timeline[before].Time;
+            if (priorDuration < windowMs || priorDuration > windowMs * 2 ||
+                speed - HorizontalSpeed(before, i) < referenceSpeed * releaseRelativeSpeedIncrease)
+                continue;
+
+            releaseAccelerationSampleIndex = FindNearbyReleasePulse(i);
+            return i;
+        }
+
+        return -1;
     }
 
-    private void DrawReleaseDirection(Vector3 origin, Vector3 impulse)
+    private Vector2 HorizontalDisplacement(int start, int end)
     {
-        if (impulse.sqrMagnitude <= 0f)
+        Vector3 delta = timeline[end].Value - timeline[start].Value;
+        return new Vector2(delta.x, delta.z);
+    }
+
+    private float HorizontalSpeed(int start, int end)
+    {
+        return HorizontalDisplacement(start, end).magnitude * 1000f /
+            (float)(timeline[end].Time - timeline[start].Time);
+    }
+
+    private int FindSampleAfterWindow(int start, double windowMs, int limit)
+    {
+        double startTime = timeline[start].Time;
+        for (int i = start + 1; i <= limit; i++)
+        {
+            double elapsed = timeline[i].Time - startTime;
+            if (elapsed >= windowMs)
+                return elapsed <= windowMs * 2.0 ? i : -1;
+        }
+
+        return -1;
+    }
+
+    private int FindNearbyReleasePulse(int release)
+    {
+        if (accelerationBySample == null)
+            return -1;
+
+        const int baselineSamples = 5;
+        const double pulseWindowMs = 75;
+        double releaseTime = timeline[release].Time;
+        int first = release;
+        while (first > baselineSamples && releaseTime - timeline[first - 1].Time <= pulseWindowMs)
+            first--;
+
+        int peak = -1;
+        float bestRise = 0f;
+        for (int i = Mathf.Max(first, baselineSamples);
+             i < timeline.Length && timeline[i].Time - releaseTime <= pulseWindowMs; i++)
+        {
+            float baseline = 0f;
+            for (int j = i - baselineSamples; j < i; j++)
+                baseline += accelerationBySample[j].Magnitude;
+
+            float rise = accelerationBySample[i].Magnitude - baseline / baselineSamples;
+            if (rise > bestRise && rise >= releaseMinimumAccelerationRise)
+            {
+                bestRise = rise;
+                peak = i;
+            }
+        }
+
+        return peak;
+    }
+
+    private void ShowReleaseDiagnostics(int index)
+    {
+        ClearReleaseDiagnostics();
+        releaseMarker.transform.localPosition = timeline[index].Value * drawnScale;
+        DrawReleaseDirection(releaseMarker.transform.position, EstimateReleaseDirection(index));
+
+        if (accelerationBySample != null)
+        {
+            float magnitude = accelerationBySample[index].Magnitude;
+            releaseMagnitudeText.text = System.FormattableString.Invariant($"Release magnitude: {magnitude:0.000}");
+        }
+    }
+
+    private void DrawReleaseDirection(Vector3 origin, Vector3 direction)
+    {
+        if (direction.sqrMagnitude <= 0f)
             return;
 
         var lineObject = new GameObject("Release Direction Debug Line", typeof(LineRenderer));
@@ -1003,27 +1206,12 @@ public class CatchPath : MonoBehaviour
         releaseDirectionLine.sortingOrder = releaseMarker.sortingOrder + 2;
         releaseDirectionLine.positionCount = 2;
         releaseDirectionLine.SetPosition(0, origin);
-        releaseDirectionWorld = impulse.normalized;
+        releaseDirectionWorld = transform.TransformDirection(direction).normalized;
         releaseDirectionLine.SetPosition(1, origin + releaseDirectionWorld * releaseDirectionLineLength);
         releaseDirectionLine.enabled = showReleaseDirection;
     }
 
-    private System.Collections.IEnumerator ApplyReleaseImpulseNextFrame(Rigidbody ball, Vector3 impulse, float magnitude)
-    {
-        yield return null;
-        if (ball == null || ball != releasedBall)
-            yield break;
-
-        ball.isKinematic = false;
-        ball.useGravity = true;
-        ball.interpolation = RigidbodyInterpolation.Interpolate;
-        ball.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
-        ball.AddForce(impulse, ForceMode.Impulse);
-        if (impulse.sqrMagnitude > 0f)
-            launchMagnitudeText.text = System.FormattableString.Invariant($"Launch magnitude: {magnitude:0.000}");
-    }
-
-    private Vector3 EstimateReleasedBallDirection(int index)
+    private Vector3 EstimateReleaseDirection(int index)
     {
         const int launchPointCount = 3;
         var points = new List<Vector3>(launchPointCount);
@@ -1043,14 +1231,10 @@ public class CatchPath : MonoBehaviour
         return (target - timeline[index].Value).normalized;
     }
 
-    private void DestroyReleasedBall()
+    private void ClearReleaseDiagnostics()
     {
-        if (releasedBall != null)
-            Destroy(releasedBall.gameObject);
-
-        releasedBall = null;
-        if (launchMagnitudeText != null)
-            launchMagnitudeText.text = "Launch magnitude: —";
+        if (releaseMagnitudeText != null)
+            releaseMagnitudeText.text = "Release magnitude: —";
         if (releaseDirectionLine != null)
             Destroy(releaseDirectionLine.gameObject);
 
@@ -1061,6 +1245,8 @@ public class CatchPath : MonoBehaviour
     {
         UpdateSmoothedXVelocity();
         UpdateBallMarker();
+        UpdateAccelerationGraphMarkers();
+        UpdateTurnMarker(bounceMarker, bounceSampleIndex);
         UpdateBallMagnitudeText();
         if (autoPauseToggle.isOn != autoPauseOnDirectionSwitch)
             autoPauseToggle.SetIsOnWithoutNotify(autoPauseOnDirectionSwitch);
@@ -1106,6 +1292,17 @@ public class CatchPath : MonoBehaviour
         accelerationArrow.gameObject.SetActive(true);
     }
 
+    private void UpdateTurnMarker(MeshRenderer marker, int sampleIndex)
+    {
+        bool reached = sampleIndex >= 0 && sampleIndex < visibleCount;
+        marker.enabled = reached;
+        if (!reached)
+            return;
+
+        marker.transform.localPosition = timeline[sampleIndex].Value * drawnScale;
+        marker.transform.localScale = Vector3.one * (ballDiameter * 0.8f);
+    }
+
     private void CreateArrow()
     {
         var arrow = new GameObject("Acceleration Arrow", typeof(MeshFilter), typeof(MeshRenderer));
@@ -1146,16 +1343,18 @@ public class CatchPath : MonoBehaviour
 
     private void OnDestroy()
     {
-        DestroyReleasedBall();
+        ClearReleaseDiagnostics();
         ClearAveragePoints();
+        Destroy(accelerationGraphTexture);
         Destroy(ballMarkerMaterial);
         Destroy(releaseMarkerMaterial);
         Destroy(averagePointMaterial);
-        Destroy(releasedBallMaterial);
         if (ballMarker != null)
             Destroy(ballMarker.gameObject);
         if (releaseMarker != null)
             Destroy(releaseMarker.gameObject);
+        if (bounceMarker != null)
+            Destroy(bounceMarker.gameObject);
         if (ownedEventSystem != null)
             Destroy(ownedEventSystem);
 
@@ -1179,8 +1378,8 @@ public class CatchPath : MonoBehaviour
         visibleCount = 0;
         elapsedMs = 0;
         isPlaying = false;
-        loadedTeleportDistanceAllowance = teleportDistanceAllowance;
-        loadedTeleportMaxSpeed = teleportMaxSpeed;
+        loadedTeleportMaximumJump = teleportMaximumJump;
+        loadedTeleportSpeedLimit = teleportSpeedLimit;
         var unfiltered = drawnSamples != null
             ? ReadTimeline(drawnSamples)
             : System.Array.Empty<(double Time, Vector3 Value, float Magnitude)>();
@@ -1189,6 +1388,7 @@ public class CatchPath : MonoBehaviour
         timeline = retainedSampleIndices.Select(index => unfiltered[index]).ToArray();
         FrameCatchIn3D();
         RefreshAcceleration();
+        DrawAccelerationGraph();
         RefreshLowestY();
 
         if (accelerationArrow != null)
@@ -1207,8 +1407,11 @@ public class CatchPath : MonoBehaviour
                 var current = positions[i];
                 var last = positions[previous];
                 double seconds = (current.Time - last.Time) / 1000.0;
+                if (seconds <= 0)
+                    continue;
+
                 Vector3 delta = current.Value - last.Value;
-                double maxDistance = teleportDistanceAllowance + teleportMaxSpeed * seconds;
+                double maxDistance = System.Math.Min(teleportMaximumJump, teleportSpeedLimit * seconds);
                 double distanceSquared = (double)delta.x * delta.x +
                     (double)delta.y * delta.y + (double)delta.z * delta.z;
                 if (distanceSquared > maxDistance * maxDistance)
