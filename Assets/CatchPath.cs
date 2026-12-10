@@ -44,6 +44,11 @@ public class CatchPath : MonoBehaviour
     private TMP_Text smoothedXVelocityText;
     private TMP_Text lowestYText;
     private TMP_Text impactMagnitudeText;
+    private TMP_Text contactOutcomeText;
+    private int catchContactSampleIndex = -1;
+    private int reboundSampleIndex = -1;
+    [SerializeField, Range(0.05f, 0.95f), Tooltip("Maximum outgoing speed divided by incoming speed to count as a catch.")]
+    private float catchSpeedRetention = 0.25f;
     private int displayedImpactSample = -2;
     private float displayedMinimumDistance;
     private int bounceSampleIndex = -1;
@@ -166,8 +171,11 @@ public class CatchPath : MonoBehaviour
         CreateReleaseMagnitudeText(canvas.transform);
         CreateSmoothedXVelocityText(canvas.transform);
         CreateLowestYText(canvas.transform);
-        impactMagnitudeText = CreateGraphText(canvas.transform, "", 20f, 225f, 275f, 235f, 16f);
+        impactMagnitudeText = CreateGraphText(canvas.transform, "", 20f, 225f, 360f, 300f, 16f);
         impactMagnitudeText.gameObject.name = "Magnitude Before Spike";
+        contactOutcomeText = CreateGraphText(canvas.transform, "", 20f, 535f, 425f, 34f, 20f);
+        contactOutcomeText.gameObject.name = "Contact Outcome";
+        contactOutcomeText.fontStyle = FontStyles.Bold;
         playbackEventEntries = CreatePlaybackList(canvas.transform, "Playback events", -20f);
         xVelocityEntries = CreatePlaybackList(canvas.transform, "X velocity (units/s)", -220f);
         CreateAccelerationGraph(canvas.transform);
@@ -502,6 +510,8 @@ public class CatchPath : MonoBehaviour
         distanceTraveled = 0f;
         releaseSampleIndex = -1;
         bounceSampleIndex = -1;
+        catchContactSampleIndex = -1;
+        reboundSampleIndex = -1;
         releaseAccelerationSampleIndex = -1;
         ClearReleaseDiagnostics();
         releaseMarker.enabled = false;
@@ -879,7 +889,7 @@ public class CatchPath : MonoBehaviour
         {
             RefreshAcceleration();
             DrawAccelerationGraph();
-            bounceSampleIndex = FindBounceMagnitudePeak();
+            RefreshContactClassification();
         }
 
         if (displayedMinimumDistance != minimumDirectionSwitchDistance)
@@ -922,7 +932,7 @@ public class CatchPath : MonoBehaviour
             {
                 playbackStepMs = stepTime * 1000.0;
                 releaseSampleIndex = FindReleaseSample();
-                bounceSampleIndex = FindBounceMagnitudePeak();
+                RefreshContactClassification();
             }
 
             playbackStartedAt = Time.unscaledTimeAsDouble - elapsedMs / 1000.0;
@@ -959,7 +969,19 @@ public class CatchPath : MonoBehaviour
             }
 
             if (bounceSampleIndex >= previousCount && bounceSampleIndex < nextCount)
-                AddPlaybackEvent(bounceSampleIndex, "Bounce");
+            {
+                string contact = catchContactSampleIndex == bounceSampleIndex ? "Caught" :
+                    reboundSampleIndex == bounceSampleIndex ? "Bounce" : "Contact";
+                AddPlaybackEvent(bounceSampleIndex, contact);
+            }
+
+            if (reboundSampleIndex != bounceSampleIndex &&
+                reboundSampleIndex >= previousCount && reboundSampleIndex < nextCount)
+                AddPlaybackEvent(reboundSampleIndex, "Bounce");
+
+            if (catchContactSampleIndex != bounceSampleIndex &&
+                catchContactSampleIndex >= previousCount && catchContactSampleIndex < nextCount)
+                AddPlaybackEvent(catchContactSampleIndex, reboundSampleIndex >= 0 ? "Bounced then caught" : "Caught");
 
             for (int index = previousCount; index < nextCount; index++)
             {
@@ -1031,6 +1053,97 @@ public class CatchPath : MonoBehaviour
             positionLine.SetPosition(i, timeline[i].Value * drawnScale);
     }
 
+    private void RefreshContactClassification()
+    {
+        bounceSampleIndex = FindBounceMagnitudePeak();
+        catchContactSampleIndex = -1;
+        reboundSampleIndex = -1;
+        if (bounceSampleIndex < 0)
+            return;
+
+        if (LooksLikeCatch(bounceSampleIndex))
+        {
+            catchContactSampleIndex = bounceSampleIndex;
+            return;
+        }
+
+        if (LooksLikeRebound(bounceSampleIndex))
+            reboundSampleIndex = bounceSampleIndex;
+
+        double nextContactTime = timeline[bounceSampleIndex].Time + 100.0;
+        for (int i = bounceSampleIndex + 1; i + 1 < timeline.Length; i++)
+        {
+            if (timeline[i].Time < nextContactTime || !IsContactMagnitudePeak(i))
+                continue;
+
+            if (LooksLikeCatch(i))
+            {
+                catchContactSampleIndex = i;
+                return;
+            }
+
+            if (reboundSampleIndex < 0 && LooksLikeRebound(i))
+            {
+                reboundSampleIndex = i;
+                nextContactTime = timeline[i].Time + 100.0;
+            }
+        }
+    }
+
+    private bool LooksLikeRebound(int sample)
+    {
+        if (!TryFitContactVelocities(sample, 5, out var before5, out var after5) ||
+            !TryFitContactVelocities(sample, 10, out var before10, out var after10))
+            return false;
+
+        const float minimumVerticalSpeed = 0.5f;
+        bool shortReversal = before5.y < -minimumVerticalSpeed && after5.y > minimumVerticalSpeed;
+        bool longReversal = before10.y < -minimumVerticalSpeed && after10.y > minimumVerticalSpeed;
+        return (shortReversal && after10.y >= -minimumVerticalSpeed ||
+                longReversal && after5.y >= -minimumVerticalSpeed) &&
+            after10.magnitude > before10.magnitude * catchSpeedRetention;
+    }
+
+    private bool LooksLikeCatch(int sample)
+    {
+        return HasMajorSpeedDrop(sample, 5) && HasMajorSpeedDrop(sample, 10);
+    }
+
+    private bool HasMajorSpeedDrop(int sample, int count)
+    {
+        if (!TryFitContactVelocities(sample, count, out var before, out var after))
+            return false;
+
+        const float minimumIncomingSpeed = 2f;
+        float incomingSpeed = before.magnitude;
+        return incomingSpeed >= minimumIncomingSpeed && after.magnitude <= incomingSpeed * catchSpeedRetention;
+    }
+
+    private bool TryFitContactVelocities(int sample, int count, out Vector3 incoming, out Vector3 outgoing)
+    {
+        bool hasIncoming = TryFitImpactVelocity(Mathf.Max(0, sample - count), sample - 1, out incoming);
+        bool hasOutgoing = TryFitImpactVelocity(sample + 1, Mathf.Min(timeline.Length - 1, sample + count), out outgoing);
+        return hasIncoming && hasOutgoing;
+    }
+
+    private bool IsContactMagnitudePeak(int index)
+    {
+        const int baselineSamples = 5;
+        if (index < baselineSamples)
+            return false;
+
+        float magnitude = accelerationBySample[index].Magnitude;
+        if (magnitude <= accelerationBySample[index - 1].Magnitude ||
+            magnitude < accelerationBySample[index + 1].Magnitude)
+            return false;
+
+        float baseline = 0f;
+        for (int i = index - baselineSamples; i < index; i++)
+            baseline += accelerationBySample[i].Magnitude;
+
+        return magnitude - baseline / baselineSamples >= bounceMinimumMagnitudeRise;
+    }
+
     private int FindBounceMagnitudePeak()
     {
         if (releaseSampleIndex < 0 || accelerationBySample == null)
@@ -1061,16 +1174,7 @@ public class CatchPath : MonoBehaviour
                 continue;
             }
 
-            if (timeline[i].Time < earliestBounce ||
-                magnitude <= accelerationBySample[i - 1].Magnitude ||
-                magnitude < accelerationBySample[i + 1].Magnitude)
-                continue;
-
-            float baseline = 0f;
-            for (int j = i - baselineSamples; j < i; j++)
-                baseline += accelerationBySample[j].Magnitude;
-
-            if (magnitude - baseline / baselineSamples >= bounceMinimumMagnitudeRise)
+            if (timeline[i].Time >= earliestBounce && IsContactMagnitudePeak(i))
                 return i;
         }
 
@@ -1285,6 +1389,7 @@ public class CatchPath : MonoBehaviour
         UpdateAccelerationGraphMarkers();
         UpdateTurnMarker(bounceMarker, bounceSampleIndex);
         UpdateImpactMagnitudeText();
+        UpdateContactOutcome();
         UpdateBallMagnitudeText();
         if (autoPauseToggle.isOn != autoPauseOnDirectionSwitch)
             autoPauseToggle.SetIsOnWithoutNotify(autoPauseOnDirectionSwitch);
@@ -1349,9 +1454,7 @@ public class CatchPath : MonoBehaviour
         var text = new System.Text.StringBuilder(heading);
         text.Append("\nOffset (ms)<pos=120px>Magnitude");
         double impactTime = timeline[sample].Time;
-        const int samplesPerSide = 5;
-        int firstBefore = Mathf.Max(0, sample - samplesPerSide);
-        int lastAfter = Mathf.Min(timeline.Length - 1, sample + samplesPerSide);
+        int firstBefore = Mathf.Max(0, sample - 5);
         for (int i = firstBefore; i <= sample; i++)
         {
             double offset = timeline[i].Time - impactTime;
@@ -1365,17 +1468,47 @@ public class CatchPath : MonoBehaviour
                 text.Append("</b>");
         }
 
-        text.AppendLine();
-        text.Append("Incoming speed: ").Append(FormatImpactSpeed(firstBefore, sample - 1));
-        text.AppendLine();
-        text.Append("Outgoing speed: ").Append(FormatImpactSpeed(sample + 1, lastAfter));
+        text.Append("\n<b>5-point velocity fits</b>\nIncoming: ")
+            .Append(FormatImpactSpeed(firstBefore, sample - 1));
+        text.Append("\nOutgoing: ")
+            .Append(FormatImpactSpeed(sample + 1, Mathf.Min(timeline.Length - 1, sample + 5)));
+
+        text.Append("\n<b>10-point velocity fits</b>\nIncoming: ")
+            .Append(FormatImpactSpeed(Mathf.Max(0, sample - 10), sample - 1));
+        text.Append("\nOutgoing: ")
+            .Append(FormatImpactSpeed(sample + 1, Mathf.Min(timeline.Length - 1, sample + 10)));
         impactMagnitudeText.text = text.ToString();
+    }
+
+    private void UpdateContactOutcome()
+    {
+        if (catchContactSampleIndex >= 0 && catchContactSampleIndex < visibleCount)
+        {
+            contactOutcomeText.text = reboundSampleIndex >= 0 ? "Bounced then caught" :
+                catchContactSampleIndex == bounceSampleIndex ? "Caught" : "Caught (earlier contact uncertain)";
+        }
+        else if (reboundSampleIndex >= 0 && reboundSampleIndex < visibleCount)
+            contactOutcomeText.text = "Bounce detected";
+        else if (bounceSampleIndex >= 0 && bounceSampleIndex < visibleCount)
+            contactOutcomeText.text = visibleCount < timeline.Length ? "Contact uncertain — checking later spikes" : "Contact uncertain";
+        else
+            contactOutcomeText.text = string.Empty;
     }
 
     private string FormatImpactSpeed(int first, int last)
     {
-        if (last <= first)
+        if (!TryFitImpactVelocity(first, last, out var velocity))
             return "—";
+
+        int count = last - first + 1;
+        return System.FormattableString.Invariant($"{velocity.magnitude:0.00} m/s   |   Y {velocity.y:+0.00;-0.00;0.00} m/s   ({count})");
+    }
+
+    private bool TryFitImpactVelocity(int first, int last, out Vector3 velocity)
+    {
+        velocity = Vector3.zero;
+        if (first < 0 || last <= first)
+            return false;
 
         var origin = timeline[first];
         int count = last - first + 1;
@@ -1394,10 +1527,10 @@ public class CatchPath : MonoBehaviour
 
         double timeVariance = timeSquaredSum - timeSum * timeSum / count;
         if (timeVariance <= 0)
-            return "—";
+            return false;
 
-        Vector3 velocity = (timePositionSum - (float)(timeSum / count) * positionSum) / (float)timeVariance;
-        return System.FormattableString.Invariant($"{velocity.magnitude:0.00} m/s");
+        velocity = (timePositionSum - (float)(timeSum / count) * positionSum) / (float)timeVariance;
+        return true;
     }
 
     private void UpdateTurnMarker(MeshRenderer marker, int sampleIndex)
