@@ -250,6 +250,9 @@ MonoBehaviour:
   ballDiameter: 1
   averagePointDiameter: 0.25
   minimumPurplePointSpacing: 0.1
+  standingModel: {fileID: 1300920896}
+  crouchModelPrefab: {fileID: 919132149155446097, guid: dffa51fee9b2b6e42b6680d1507dc18c, type: 3}
+  crouchDurationSeconds: 0.35
   ballFollowSpeed: 5
   velocitySignAveragingTime: 0.1
   minimumDirectionSwitchDistance: 10
@@ -273,7 +276,7 @@ MonoBehaviour:
   teleportMaximumJump: 2
   teleportSpeedLimit: 60
   catchVideoOffsetSeconds: 0
-  hideText: 1
+  hideText: 0
 --- !u!4 &250913207
 Transform:
   m_ObjectHideFlags: 0
@@ -801,6 +804,11 @@ PrefabInstance:
     m_AddedGameObjects: []
     m_AddedComponents: []
   m_SourcePrefab: {fileID: 100100000, guid: ddff57e5fb508fb439c35aea3b4b6435, type: 3}
+--- !u!1 &1300920896 stripped
+GameObject:
+  m_CorrespondingSourceObject: {fileID: 919132149155446097, guid: ddff57e5fb508fb439c35aea3b4b6435, type: 3}
+  m_PrefabInstance: {fileID: 1300920895}
+  m_PrefabAsset: {fileID: 0}
 --- !u!1660057539 &9223372036854775807
 SceneRoots:
   m_ObjectHideFlags: 0

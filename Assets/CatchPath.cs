@@ -45,9 +45,19 @@ public partial class CatchPath : MonoBehaviour
     private TMP_Text smoothedXVelocityText;
     private TMP_Text lowestYText;
     private TMP_Text impactMagnitudeText;
+    private TMP_Text peakClassificationTitle;
+    private TMP_Text peakClassificationDetail;
+    private int displayedPeakClassification = -3;
     private int displayedImpactSample = -2;
     private float displayedMinimumDistance;
     private readonly HashSet<int> spikeSamples = new HashSet<int>();
+    private int secondMagnitudeSpikeIndex = -1;
+    [SerializeField] private GameObject standingModel;
+    [SerializeField] private GameObject crouchModelPrefab;
+    [SerializeField, Min(0.01f)] private float crouchDurationSeconds = 0.35f;
+    private GameObject crouchModel;
+    private double crouchUntil;
+    private readonly Dictionary<int, float> bounceAverageHeights = new Dictionary<int, float>();
     private int spikeSampleIndex = -1;
     private int lowestYSampleIndex = -1;
     private float smoothedXVelocity;
@@ -85,6 +95,15 @@ public partial class CatchPath : MonoBehaviour
     private float? displayedBallMagnitude;
     private MeshRenderer releaseMarker;
     private MeshRenderer spikeMarker;
+    [SerializeField, Range(0f, 1f), Tooltip("Fraction of the incoming vertical speed retained after the bounce.")]
+    private float bounceRestitution = 0.65f;
+    [SerializeField, Range(0f, 1f), Tooltip("Fraction of the incoming horizontal speed retained after the bounce.")]
+    private float bounceHorizontalRetention = 0.9f;
+    [SerializeField, Min(0f), Tooltip("Maximum distance from Y = 0 for the average of the spike point and the next four recorded points, in metres.")]
+    private float bounceGroundTolerance = 0.1f;
+    private const int BounceGroundSampleCount = 5;
+    private LineRenderer incomingVelocityLine;
+    private LineRenderer predictedBounceLine;
     private int releaseSampleIndex = -1;
     private int releaseAccelerationSampleIndex = -1;
     private TMP_Text releaseMagnitudeText;
@@ -128,6 +147,7 @@ public partial class CatchPath : MonoBehaviour
     private RawImage accelerationGraphPlot;
     private RectTransform accelerationGraphCursor;
     private RectTransform accelerationGraphRelease;
+    private RectTransform accelerationGraphSecondPeak;
     private RectTransform accelerationGraphSelection;
     private TMP_Text accelerationGraphYReading;
     private TMP_Text accelerationGraphDuration;
@@ -175,7 +195,7 @@ public partial class CatchPath : MonoBehaviour
         autoPauseToggle = CreateVisibilityToggle(canvas.transform, "Auto pause",
             new Vector2(395f, -110f), 140f, autoPauseOnDirectionSwitch);
         autoPauseToggle.onValueChanged.AddListener(pause => autoPauseOnDirectionSwitch = pause);
-        spikePauseToggle = CreateVisibilityToggle(canvas.transform, "Pause at spike",
+        spikePauseToggle = CreateVisibilityToggle(canvas.transform, "Pause at bounce",
             new Vector2(395f, -150f), 152f, autoPauseAtSpike);
         spikePauseToggle.onValueChanged.AddListener(pause => autoPauseAtSpike = pause);
         CreateReleaseMagnitudeText(canvas.transform);
@@ -534,10 +554,13 @@ public partial class CatchPath : MonoBehaviour
 
     private void ResetXVelocity()
     {
+        crouchUntil = 0;
         ClearAveragePoints();
         distanceTraveled = 0f;
         releaseSampleIndex = -1;
         spikeSamples.Clear();
+        secondMagnitudeSpikeIndex = -1;
+        bounceAverageHeights.Clear();
         spikeSampleIndex = -1;
         releaseAccelerationSampleIndex = -1;
         ClearReleaseDiagnostics();
@@ -736,9 +759,30 @@ public partial class CatchPath : MonoBehaviour
         };
         accelerationGraphPlot.texture = accelerationGraphTexture;
         accelerationGraphRelease = CreateGraphMarker(plotRect, "Release", new Color(1f, 0.33f, 0.78f));
+        accelerationGraphSecondPeak = CreateGraphMarker(plotRect, "Second Magnitude Peak", new Color(1f, 0.72f, 0.18f));
+        accelerationGraphSecondPeak.sizeDelta = new Vector2(4f, 0f);
         accelerationGraphSelection = CreateGraphMarker(plotRect, "Selected Sample", new Color(0.4f, 0.86f, 1f));
         accelerationGraphCursor = CreateGraphMarker(plotRect, "Playback Cursor", Color.white);
         SetUpGraphZoom();
+        CreatePeakClassificationPanel(rect);
+    }
+
+    private void CreatePeakClassificationPanel(RectTransform timelinePanel)
+    {
+        var panel = new GameObject("Second Peak Classification", typeof(RectTransform), typeof(Image));
+        panel.transform.SetParent(timelinePanel, false);
+        var rect = panel.GetComponent<RectTransform>();
+        rect.anchorMin = rect.anchorMax = new Vector2(0f, 1f);
+        rect.pivot = Vector2.zero;
+        rect.anchoredPosition = new Vector2(0f, 8f);
+        rect.sizeDelta = new Vector2(timelinePanel.sizeDelta.x, 105f);
+        var background = panel.GetComponent<Image>();
+        background.color = timelinePanel.GetComponent<Image>().color;
+        background.raycastTarget = false;
+
+        peakClassificationTitle = CreateGraphText(rect, "", 12f, 4f, 406f, 46f, 36f);
+        peakClassificationTitle.fontStyle = FontStyles.Bold;
+        peakClassificationDetail = CreateGraphText(rect, "", 12f, 51f, 406f, 46f, 15f);
     }
 
     private TMP_Text CreateGraphText(Transform panel, string caption, float left, float top, float width,
@@ -1059,6 +1103,10 @@ public partial class CatchPath : MonoBehaviour
         int previousCount = visibleCount;
         visibleCount = nextCount;
         UpdatePositionLine(previousCount);
+        if (secondMagnitudeSpikeIndex >= previousCount && secondMagnitudeSpikeIndex < nextCount &&
+            (isPlaying || elapsedMs - PlaybackSampleTimeMs(secondMagnitudeSpikeIndex) < crouchDurationSeconds * 1000.0))
+            crouchUntil = Time.unscaledTimeAsDouble + crouchDurationSeconds;
+
         if (releaseSampleIndex >= previousCount && releaseSampleIndex < nextCount)
         {
             releaseMarker.enabled = true;
@@ -1068,7 +1116,9 @@ public partial class CatchPath : MonoBehaviour
 
         for (int index = previousCount; index < nextCount; index++)
         {
-            if (spikeSamples.Contains(index))
+            if (bounceAverageHeights.TryGetValue(index, out float averageHeight))
+                AddPlaybackEvent(index, System.FormattableString.Invariant($"Magnitude spike · bounce (mean Y {averageHeight:0.000} m)"));
+            else if (spikeSamples.Contains(index))
                 AddPlaybackEvent(index, System.FormattableString.Invariant($"Magnitude spike · Y {timeline[index].Value.y:0.00000} m"));
 
             RecordXVelocity(index);
@@ -1162,7 +1212,10 @@ public partial class CatchPath : MonoBehaviour
 
     private void RefreshPostReleaseMagnitudePeaks()
     {
+        displayedPeakClassification = -3;
         spikeSamples.Clear();
+        secondMagnitudeSpikeIndex = -1;
+        bounceAverageHeights.Clear();
         spikeSampleIndex = -1;
         if (releaseSampleIndex < 0 || accelerationBySample == null)
             return;
@@ -1196,9 +1249,32 @@ public partial class CatchPath : MonoBehaviour
                 continue;
 
             spikeSamples.Add(i);
+            // The release pulse is the first magnitude peak.
+            if (spikeSamples.Count == 1)
+                secondMagnitudeSpikeIndex = i;
+
+            if (!TryGetPeakAverageHeight(i, out float averageHeight) ||
+                Mathf.Abs(averageHeight) > bounceGroundTolerance)
+                continue;
+
+            bounceAverageHeights.Add(i, averageHeight);
             if (spikeSampleIndex < 0)
                 spikeSampleIndex = i;
         }
+    }
+
+    private bool TryGetPeakAverageHeight(int spikeIndex, out float averageHeight)
+    {
+        averageHeight = 0f;
+        int end = spikeIndex + BounceGroundSampleCount;
+        if (end > timeline.Length)
+            return false;
+
+        for (int i = spikeIndex; i < end; i++)
+            averageHeight += timeline[i].Value.y;
+
+        averageHeight /= BounceGroundSampleCount;
+        return float.IsFinite(averageHeight);
     }
 
     private int FindReleaseSample()
@@ -1409,6 +1485,9 @@ public partial class CatchPath : MonoBehaviour
         UpdateCatchVideo();
         UpdateAccelerationGraphMarkers();
         UpdateTurnMarker(spikeMarker, spikeSampleIndex);
+        UpdateBouncePrediction();
+        UpdateCrouchPose();
+        UpdatePeakClassification();
         UpdateImpactMagnitudeText();
         UpdateBallMagnitudeText();
         if (spikePauseToggle.isOn != autoPauseAtSpike)
@@ -1458,9 +1537,149 @@ public partial class CatchPath : MonoBehaviour
         accelerationArrow.gameObject.SetActive(true);
     }
 
+    private void UpdateCrouchPose()
+    {
+        if (standingModel == null || crouchModelPrefab == null)
+            return;
+
+        bool showCrouch = Time.unscaledTimeAsDouble < crouchUntil;
+        if (showCrouch && crouchModel == null)
+        {
+            Transform standing = standingModel.transform;
+            crouchModel = Instantiate(crouchModelPrefab, standing.parent);
+            crouchModel.transform.SetLocalPositionAndRotation(standing.localPosition, standing.localRotation);
+            crouchModel.transform.localScale = standing.localScale;
+        }
+
+        if (crouchModel == null || (crouchModel.activeSelf == showCrouch && standingModel.activeSelf != showCrouch))
+            return;
+
+        standingModel.SetActive(!showCrouch);
+        crouchModel.SetActive(showCrouch);
+    }
+
+    private void OnDisable()
+    {
+        crouchUntil = 0;
+        UpdateCrouchPose();
+    }
+
+    private void UpdateBouncePrediction()
+    {
+        const int fitSamples = 10;
+        const int arcSegments = 32;
+        const float gravity = 9.81f;
+        int impact = spikeSampleIndex;
+        if (impact < 0 || impact >= visibleCount ||
+            !TryFitImpactVelocity(Mathf.Max(0, impact - fitSamples), impact - 1, out Vector3 incoming) ||
+            incoming.sqrMagnitude <= 0f)
+        {
+            if (incomingVelocityLine != null)
+                incomingVelocityLine.enabled = false;
+            if (predictedBounceLine != null)
+                predictedBounceLine.enabled = false;
+            return;
+        }
+
+        Vector3 origin = timeline[impact].Value * drawnScale;
+        if (incomingVelocityLine == null)
+            incomingVelocityLine = CreateBounceLine("VECTOR in", new Color(0.8f, 0.45f, 1f), 5);
+
+        Vector3 direction = incoming.normalized;
+        Vector3 tail = origin - incoming * (0.15f * drawnScale);
+        Vector3 headBase = Vector3.Lerp(origin, tail, 0.25f);
+        Vector3 wing = Vector3.Cross(direction,
+            Mathf.Abs(direction.y) > 0.95f ? Vector3.right : Vector3.up).normalized *
+            (Vector3.Distance(origin, headBase) * 0.55f);
+        incomingVelocityLine.SetPosition(0, tail);
+        incomingVelocityLine.SetPosition(1, origin);
+        incomingVelocityLine.SetPosition(2, headBase + wing);
+        incomingVelocityLine.SetPosition(3, origin);
+        incomingVelocityLine.SetPosition(4, headBase - wing);
+        incomingVelocityLine.enabled = true;
+
+        float reboundSpeed = -incoming.y * bounceRestitution;
+        if (reboundSpeed <= 0f)
+        {
+            if (predictedBounceLine != null)
+                predictedBounceLine.enabled = false;
+            return;
+        }
+
+        if (predictedBounceLine == null)
+            predictedBounceLine = CreateBounceLine("Predicted Bounce Arc", new Color(1f, 0.75f, 0.2f), arcSegments + 1);
+
+        var outgoing = new Vector3(incoming.x * bounceHorizontalRetention, reboundSpeed,
+            incoming.z * bounceHorizontalRetention);
+        float flightSeconds = 2f * reboundSpeed / gravity;
+        for (int i = 0; i <= arcSegments; i++)
+        {
+            float time = flightSeconds * i / arcSegments;
+            Vector3 displacement = outgoing * time + Vector3.down * (0.5f * gravity * time * time);
+            predictedBounceLine.SetPosition(i, origin + displacement * drawnScale);
+        }
+
+        predictedBounceLine.enabled = true;
+    }
+
+    private LineRenderer CreateBounceLine(string objectName, Color color, int points)
+    {
+        var lineObject = new GameObject(objectName, typeof(LineRenderer));
+        lineObject.transform.SetParent(transform, false);
+        var line = lineObject.GetComponent<LineRenderer>();
+        line.useWorldSpace = false;
+        line.sharedMaterial = positionLine.sharedMaterial;
+        line.startColor = line.endColor = color;
+        line.widthMultiplier = Mathf.Max(lineWidth, 0.03f);
+        line.sortingLayerID = spikeMarker.sortingLayerID;
+        line.sortingOrder = spikeMarker.sortingOrder + 1;
+        line.positionCount = points;
+        return line;
+    }
+
+    private void UpdatePeakClassification()
+    {
+        int peak = secondMagnitudeSpikeIndex;
+        int sample = peak >= 0 && peak < visibleCount ? peak :
+            timeline.Length > 0 && visibleCount == timeline.Length ? -2 : -1;
+        if (sample == displayedPeakClassification)
+            return;
+
+        displayedPeakClassification = sample;
+        peakClassificationTitle.color = new Color(0.88f, 0.82f, 0.95f);
+        if (sample == -1)
+        {
+            peakClassificationTitle.text = "WAITING";
+            peakClassificationDetail.text = "Classification at the second magnitude peak";
+            return;
+        }
+
+        if (sample == -2 || !TryGetPeakAverageHeight(sample, out float meanY))
+        {
+            peakClassificationTitle.text = "UNCLASSIFIED";
+            peakClassificationDetail.text = sample == -2
+                ? "No second magnitude peak detected"
+                : "Five valid position samples are needed";
+            return;
+        }
+
+        bool isBounce = bounceAverageHeights.ContainsKey(sample);
+        peakClassificationTitle.text = isBounce ? "BOUNCE" : "CATCH";
+        peakClassificationTitle.color = isBounce
+            ? new Color(1f, 0.76f, 0.27f)
+            : new Color(0.47f, 0.95f, 0.83f);
+        float spikeY = timeline[sample].Value.y;
+        float meanAroundSpike = (timeline[sample - 1].Value.y + spikeY + timeline[sample + 1].Value.y) / 3f;
+        string threePointReading = float.IsFinite(meanAroundSpike)
+            ? System.FormattableString.Invariant($"{meanAroundSpike:0.000} m")
+            : "unavailable";
+        peakClassificationDetail.text = System.FormattableString.Invariant(
+            $"Spike Y {spikeY:0.000} m · 3-point mean Y {threePointReading}\nTest: 5-point mean Y {meanY:0.000} m · Ground band ±{bounceGroundTolerance:0.000} m");
+    }
+
     private void UpdateImpactMagnitudeText()
     {
-        const string heading = "Magnitude before spike (sensor units)";
+        const string heading = "Magnitude before bounce (sensor units)";
         int sample = accelerationBySample != null && spikeSampleIndex >= 0 && spikeSampleIndex < visibleCount
             ? spikeSampleIndex
             : -1;
@@ -1492,6 +1711,9 @@ public partial class CatchPath : MonoBehaviour
         }
 
         text.Append(System.FormattableString.Invariant($"\n<b>Y at spike:</b> {timeline[sample].Value.y:0.00000} m"));
+
+        text.Append(System.FormattableString.Invariant(
+            $"\n<b>Mean Y at and after spike:</b> {bounceAverageHeights[sample]:0.00000} m"));
 
         text.Append("\n<b>5-point velocity fits</b>\nIncoming: ")
             .Append(FormatImpactSpeed(firstBefore, sample - 1));
@@ -1596,6 +1818,12 @@ public partial class CatchPath : MonoBehaviour
     {
         ClearReleaseDiagnostics();
         ClearAveragePoints();
+        if (crouchModel != null)
+            Destroy(crouchModel);
+        if (incomingVelocityLine != null)
+            Destroy(incomingVelocityLine.gameObject);
+        if (predictedBounceLine != null)
+            Destroy(predictedBounceLine.gameObject);
         Destroy(accelerationGraphTexture);
         Destroy(ballMarkerMaterial);
         Destroy(releaseMarkerMaterial);

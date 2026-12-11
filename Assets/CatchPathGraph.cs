@@ -10,6 +10,7 @@ public partial class CatchPath
     private float graphViewSpan = 1f;
     private int graphSelectedSample = -1;
     private int graphFollowedSample = -1;
+    private int lastGraphSecondPeak = -2;
 
     private void SetUpGraphZoom()
     {
@@ -109,6 +110,7 @@ public partial class CatchPath
     private void RedrawAccelerationGraph()
     {
         lastGraphSample = lastGraphRelease = -2;
+        lastGraphSecondPeak = -2;
         bool hasData = accelerationBySample != null && accelerationBySample.Length > 0;
         accelerationGraphPlot.enabled = hasData;
         accelerationGraphScale.text = string.Empty;
@@ -291,6 +293,13 @@ public partial class CatchPath
         {
             SetGraphMarker(accelerationGraphRelease, release);
             lastGraphRelease = release;
+        }
+
+        int secondPeak = hasData ? secondMagnitudeSpikeIndex : -1;
+        if (secondPeak != lastGraphSecondPeak)
+        {
+            SetGraphMarker(accelerationGraphSecondPeak, secondPeak);
+            lastGraphSecondPeak = secondPeak;
         }
     }
 
