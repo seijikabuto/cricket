@@ -48,11 +48,13 @@ public partial class CatchPath : MonoBehaviour
     private TMP_Text peakClassificationTitle;
     private TMP_Text peakClassificationDetail;
     private int displayedPeakClassification = -3;
+    private int preCatchGroundDipIndex = -1;
     private int displayedImpactSample = -2;
     private float displayedMinimumDistance;
     private readonly HashSet<int> spikeSamples = new HashSet<int>();
     private int secondMagnitudeSpikeIndex = -1;
     private int preSpikeLowIndex = -1;
+    private int throwBackSampleIndex = -1;
     [SerializeField] private GameObject standingModel;
     [SerializeField] private GameObject crouchModelPrefab;
     [SerializeField, Min(0.01f)] private float crouchDurationSeconds = 0.35f;
@@ -101,7 +103,7 @@ public partial class CatchPath : MonoBehaviour
     [SerializeField, Range(0f, 1f), Tooltip("Fraction of the incoming horizontal speed retained after the bounce.")]
     private float bounceHorizontalRetention = 0.9f;
     [SerializeField, Min(0f), Tooltip("Maximum distance from Y = 0 for the average of the spike point and the next four recorded points, in metres.")]
-    private float bounceGroundTolerance = 0.1f;
+    private float bounceGroundTolerance = 0.5f;
     private const int BounceGroundSampleCount = 5;
     private LineRenderer incomingVelocityLine;
     private LineRenderer predictedBounceLine;
@@ -150,6 +152,8 @@ public partial class CatchPath : MonoBehaviour
     private RectTransform accelerationGraphRelease;
     private RectTransform accelerationGraphSecondPeak;
     private RectTransform accelerationGraphPreSpikeLow;
+    private RectTransform accelerationGraphThrowBack;
+    private static readonly Color32 ThrowBackMarkerColor = new Color32(255, 155, 221, 255);
     private RectTransform accelerationGraphSelection;
     private TMP_Text accelerationGraphYReading;
     private TMP_Text accelerationGraphDuration;
@@ -234,6 +238,7 @@ public partial class CatchPath : MonoBehaviour
         positionLine.colorGradient = gradient;
         RefreshCatchIds();
         RefreshPath();
+        InitializeCatchSetup(canvas.gameObject);
     }
 
     private void ApplyScenePalette()
@@ -640,6 +645,23 @@ public partial class CatchPath : MonoBehaviour
         pausedVideoTime = double.NaN;
         catchVideoPlayer.externalReferenceTime = 0;
 
+        if (setupVideoPaths.TryGetValue(catchId, out string importedVideo))
+        {
+            catchVideoPlayer.source = VideoSource.Url;
+            catchVideoPlayer.clip = null;
+            hasCatchVideo = !string.IsNullOrEmpty(importedVideo) && System.IO.File.Exists(importedVideo);
+            catchVideoStatus.text = hasCatchVideo
+                ? $"Catch {catchId} · Loading {System.IO.Path.GetFileName(importedVideo)}"
+                : $"Catch {catchId} · No video";
+            if (hasCatchVideo)
+            {
+                catchVideoPlayer.url = new System.Uri(importedVideo).AbsoluteUri;
+                catchVideoPlayer.Prepare();
+            }
+
+            return;
+        }
+
         int linkIndex = catchVideos.FindIndex(link => link.catchId == catchId);
         if (linkIndex >= 0)
         {
@@ -740,7 +762,7 @@ public partial class CatchPath : MonoBehaviour
         accelerationGraphStatus = CreateGraphText(rect, "", 273f, 10f, 145f, 20f, 14f);
         accelerationGraphStatus.alignment = TextAlignmentOptions.TopRight;
         CreateGraphText(rect,
-            "<color=#E8CCFF>Magnitude</color>   <color=#F58AD5>AX</color>   <color=#AA83FF>AY</color>   <color=#8F9EFF>AZ</color>   <color=#FF55C8>Release</color>   <color=#58F2B0>Pre-spike low</color>",
+            "<color=#E8CCFF>Magnitude</color>   <color=#F58AD5>AX</color>   <color=#AA83FF>AY</color>   <color=#8F9EFF>AZ</color>   <color=#FF55C8>Release</color>   <color=#58F2B0>Pre-spike low</color>   <color=#FF9BDD>Throw back</color>",
             12f, 35f, 405f, 20f, 14f);
         accelerationGraphScale = CreateGraphText(rect, "", 12f, 246f, 170f, 18f, 12f);
         accelerationGraphDuration = CreateGraphText(rect, "", 204f, 246f, 214f, 18f, 12f);
@@ -786,6 +808,8 @@ public partial class CatchPath : MonoBehaviour
         accelerationGraphSecondPeak = CreateGraphMarker(plotRect, "Second Magnitude Peak", new Color(1f, 0.72f, 0.18f));
         accelerationGraphSecondPeak.sizeDelta = new Vector2(4f, 0f);
         accelerationGraphPreSpikeLow = CreateGraphMarker(plotRect, "Pre-spike Low", new Color32(88, 242, 176, 255));
+        accelerationGraphThrowBack = CreateGraphMarker(plotRect, "Estimated Throw Back", ThrowBackMarkerColor);
+        accelerationGraphThrowBack.sizeDelta = new Vector2(3f, 0f);
         accelerationGraphSelection = CreateGraphMarker(plotRect, "Selected Sample", new Color(0.4f, 0.86f, 1f));
         accelerationGraphCursor = CreateGraphMarker(plotRect, "Playback Cursor", Color.white);
         SetUpGraphZoom();
@@ -999,6 +1023,18 @@ public partial class CatchPath : MonoBehaviour
 
     private void Update()
     {
+        if (setupOpen)
+        {
+            ReceiveSetupFileDrops();
+            return;
+        }
+
+        if (Keyboard.current?.escapeKey.wasPressedThisFrame == true)
+        {
+            OpenCatchSetup();
+            return;
+        }
+
         if (samples != drawnSamples)
             RefreshCatchIds();
 
@@ -1244,6 +1280,7 @@ public partial class CatchPath : MonoBehaviour
         int previousRelease = releaseSampleIndex;
         releaseSampleIndex = FindReleaseSample();
         RefreshPostReleaseMagnitudePeaks();
+        preCatchGroundDipIndex = FindPreCatchGroundDip();
 
         if (previousRelease != releaseSampleIndex)
         {
@@ -1261,6 +1298,7 @@ public partial class CatchPath : MonoBehaviour
         spikeSamples.Clear();
         secondMagnitudeSpikeIndex = -1;
         preSpikeLowIndex = -1;
+        throwBackSampleIndex = -1;
         bounceAverageHeights.Clear();
         spikeSampleIndex = -1;
         if (releaseSampleIndex < 0 || accelerationBySample == null)
@@ -1301,6 +1339,10 @@ public partial class CatchPath : MonoBehaviour
                 secondMagnitudeSpikeIndex = i;
                 preSpikeLowIndex = FindPreSpikeLow(i);
             }
+            else if (throwBackSampleIndex < 0 && IsThrowBackPeak(i))
+            {
+                throwBackSampleIndex = i;
+            }
 
             if (!TryGetPeakAverageHeight(i, out float averageHeight) ||
                 Mathf.Abs(averageHeight) > bounceGroundTolerance)
@@ -1310,6 +1352,25 @@ public partial class CatchPath : MonoBehaviour
             if (spikeSampleIndex < 0)
                 spikeSampleIndex = i;
         }
+    }
+
+    private bool IsThrowBackPeak(int index)
+    {
+        const double minimumDelayMs = 100;
+        const double motionWindowMs = 35;
+        const float minimumReturnSpeed = 0.5f;
+        if (timeline[index].Time - timeline[secondMagnitudeSpikeIndex].Time < minimumDelayMs)
+            return false;
+
+        int end = FindSampleAfterWindow(index, motionWindowMs, timeline.Length - 1);
+        if (end < 0)
+            return false;
+
+        Vector2 returnDirection = HorizontalDisplacement(secondMagnitudeSpikeIndex, releaseSampleIndex).normalized;
+        Vector2 motion = HorizontalDisplacement(index, end);
+        float seconds = (float)((timeline[end].Time - timeline[index].Time) / 1000.0);
+        return Vector2.Dot(motion, returnDirection) >= minimumReturnSpeed * seconds &&
+            Vector2.Dot(motion.normalized, returnDirection) >= 0.5f;
     }
 
     private bool TryGetPeakAverageHeight(int spikeIndex, out float averageHeight)
@@ -1686,11 +1747,29 @@ public partial class CatchPath : MonoBehaviour
         return line;
     }
 
+    private int FindPreCatchGroundDip()
+    {
+        if (releaseAccelerationSampleIndex < 0 || secondMagnitudeSpikeIndex < 0)
+            return -1;
+
+        for (int i = releaseAccelerationSampleIndex + 1; i < secondMagnitudeSpikeIndex; i++)
+        {
+            float lower = timeline[i].Value.y;
+            float before = timeline[i - 1].Value.y;
+            float after = timeline[i + 1].Value.y;
+            if (Mathf.Abs(lower) <= bounceGroundTolerance &&
+                lower <= before && lower <= after && (lower < before || lower < after))
+                return i;
+        }
+
+        return -1;
+    }
+
     private void UpdatePeakClassification()
     {
         int peak = secondMagnitudeSpikeIndex;
-        int sample = peak >= 0 && peak < visibleCount ? peak :
-            timeline.Length > 0 && visibleCount == timeline.Length ? -2 : -1;
+        bool playbackComplete = timeline.Length > 0 && visibleCount == timeline.Length;
+        int sample = peak >= 0 && peak < visibleCount ? peak : playbackComplete ? -2 : -1;
         if (sample == displayedPeakClassification)
             return;
 
@@ -1699,32 +1778,43 @@ public partial class CatchPath : MonoBehaviour
         if (sample == -1)
         {
             peakClassificationTitle.text = "WAITING";
-            peakClassificationDetail.text = "Classification at the second magnitude peak";
+            peakClassificationDetail.text = "Classification checks for a dip between throw and catch";
             return;
         }
 
-        if (sample == -2 || !TryGetPeakAverageHeight(sample, out float meanY))
+        if (sample == -2)
         {
             peakClassificationTitle.text = "UNCLASSIFIED";
-            peakClassificationDetail.text = sample == -2
-                ? "No second magnitude peak detected"
-                : "Five valid position samples are needed";
+            peakClassificationDetail.text = releaseAccelerationSampleIndex < 0
+                ? "No initial throw spike detected"
+                : "No catch spike detected";
             return;
         }
 
-        bool isBounce = bounceAverageHeights.ContainsKey(sample);
-        peakClassificationTitle.text = isBounce ? "BOUNCE" : "CATCH";
+        bool isBounce = preCatchGroundDipIndex >= 0;
+        peakClassificationTitle.text = isBounce ? "BOUNCE CATCH" : "REGULAR CATCH";
         peakClassificationTitle.color = isBounce
             ? new Color(1f, 0.76f, 0.27f)
             : new Color(0.47f, 0.95f, 0.83f);
-        float spikeY = timeline[sample].Value.y;
-        float meanAroundSpike = (timeline[sample - 1].Value.y + spikeY + timeline[sample + 1].Value.y) / 3f;
+        string groundReading = System.FormattableString.Invariant(
+            $"No pre-catch dip within ±{bounceGroundTolerance:0.00} m of Y = 0");
+        if (isBounce)
+        {
+            var dip = timeline[preCatchGroundDipIndex];
+            double seconds = (dip.Time - timeline[0].Time) / 1000.0;
+            groundReading = System.FormattableString.Invariant(
+                $"Ground dip Y {dip.Value.y:0.000} m at {seconds:0.000} s · band ±{bounceGroundTolerance:0.00} m");
+        }
+
+
+        float spikeY = timeline[peak].Value.y;
+        float meanAroundSpike = (timeline[peak - 1].Value.y + spikeY + timeline[peak + 1].Value.y) / 3f;
         string threePointReading = float.IsFinite(meanAroundSpike)
             ? System.FormattableString.Invariant($"{meanAroundSpike:0.000} m")
             : "unavailable";
-        string dipReading = FormatPreSpikeDip(sample);
+        string dipReading = FormatPreSpikeDip(peak);
         peakClassificationDetail.text = System.FormattableString.Invariant(
-            $"Spike Y {spikeY:0.000} m · 3-point mean Y {threePointReading}\n{dipReading}\nTest: 5-point mean Y {meanY:0.000} m · Ground band ±{bounceGroundTolerance:0.000} m");
+            $"Spike Y {spikeY:0.000} m · 3-point mean Y {threePointReading}\n{dipReading}\n{groundReading}");
     }
 
     private int FindPreSpikeLow(int spikeIndex)
@@ -1892,6 +1982,7 @@ public partial class CatchPath : MonoBehaviour
 
     private void OnDestroy()
     {
+        DisposeCatchSetup();
         ClearReleaseDiagnostics();
         ClearAveragePoints();
         if (crouchModel != null)

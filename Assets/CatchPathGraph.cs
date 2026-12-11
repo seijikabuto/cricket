@@ -13,6 +13,7 @@ public partial class CatchPath
     private int graphFollowedSample = -1;
     private int lastGraphSecondPeak = -2;
     private int lastGraphPreSpikeLow = -2;
+    private int lastGraphThrowBack = -2;
 
     private RawImage positionGraphPlot;
     private Texture2D positionGraphTexture;
@@ -22,6 +23,7 @@ public partial class CatchPath
     private RectTransform positionGraphRelease;
     private RectTransform positionGraphSecondPeak;
     private RectTransform positionGraphPreSpikeLow;
+    private RectTransform positionGraphThrowBack;
     private RectTransform positionGraphSelection;
 
     private void CreatePositionGraph(RectTransform accelerationPanel)
@@ -61,6 +63,8 @@ public partial class CatchPath
         positionGraphSecondPeak = CreateGraphMarker(plotRect, "Second Magnitude Peak", new Color(1f, 0.72f, 0.18f));
         positionGraphSecondPeak.sizeDelta = new Vector2(4f, 0f);
         positionGraphPreSpikeLow = CreateGraphMarker(plotRect, "Pre-spike Low", new Color32(88, 242, 176, 255));
+        positionGraphThrowBack = CreateGraphMarker(plotRect, "Estimated Throw Back", ThrowBackMarkerColor);
+        positionGraphThrowBack.sizeDelta = new Vector2(3f, 0f);
         positionGraphSelection = CreateGraphMarker(plotRect, "Selected Sample", new Color(0.4f, 0.86f, 1f));
         positionGraphCursor = CreateGraphMarker(plotRect, "Playback Cursor", Color.white);
     }
@@ -166,6 +170,7 @@ public partial class CatchPath
         RedrawPositionGraph();
         lastGraphSample = lastGraphRelease = -2;
         lastGraphSecondPeak = lastGraphPreSpikeLow = -2;
+        lastGraphThrowBack = -2;
         bool hasData = accelerationBySample != null && accelerationBySample.Length > 0;
         accelerationGraphPlot.enabled = hasData;
         accelerationGraphScale.text = string.Empty;
@@ -426,6 +431,14 @@ public partial class CatchPath
             SetGraphMarker(accelerationGraphPreSpikeLow, preSpikeLow);
             SetGraphMarker(positionGraphPreSpikeLow, preSpikeLow);
             lastGraphPreSpikeLow = preSpikeLow;
+        }
+
+        int throwBack = hasData ? throwBackSampleIndex : -1;
+        if (throwBack != lastGraphThrowBack)
+        {
+            SetGraphMarker(accelerationGraphThrowBack, throwBack);
+            SetGraphMarker(positionGraphThrowBack, throwBack);
+            lastGraphThrowBack = throwBack;
         }
     }
 
