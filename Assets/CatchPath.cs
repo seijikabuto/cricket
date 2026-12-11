@@ -28,8 +28,8 @@ public class CatchPath : MonoBehaviour
     private float minimumPurplePointSpacing = 0.1f;
     private float drawnPurplePointSpacing;
     private const int SamplesPerAveragePoint = 10;
-    private readonly List<(Transform Marker, Vector3 Position)> averagePoints =
-        new List<(Transform, Vector3)>();
+    private readonly List<(Transform Marker, Vector3 Position, int SampleIndex)> averagePoints =
+        new List<(Transform, Vector3, int)>();
     [SerializeField, Min(0.01f)] private float ballFollowSpeed = 20f;
 
     [SerializeField, Min(0.01f), Tooltip("Larger values require a longer change in smoothed X velocity direction.")]
@@ -46,6 +46,18 @@ public class CatchPath : MonoBehaviour
     private TMP_Text impactMagnitudeText;
     private TMP_Text contactOutcomeText;
     private int catchContactSampleIndex = -1;
+    [SerializeField] private bool showPredictedPath = true;
+    [SerializeField, Tooltip("Assumed ground height in recorded metres for the predicted path.")]
+    private float predictionGroundY;
+
+    private LineRenderer predictionLine;
+    private LineRenderer incomingBounceLine;
+    private LineRenderer averageBounceLine;
+    private Vector3 averageBounceDirection;
+    private Vector3 incomingBounceDirection;
+    [SerializeField, Min(0.01f)] private float incomingBounceLineLength = 1f;
+    private Vector3[] predictedPositions = System.Array.Empty<Vector3>();
+    private int renderedPredictionBounce = -1;
     private int reboundSampleIndex = -1;
     [SerializeField, Range(0.05f, 0.95f), Tooltip("Maximum outgoing speed divided by incoming speed to count as a catch.")]
     private float catchSpeedRetention = 0.25f;
@@ -97,6 +109,8 @@ public class CatchPath : MonoBehaviour
     private Toggle releaseDirectionToggle;
     [SerializeField] private bool autoPauseOnDirectionSwitch = true;
     private Toggle autoPauseToggle;
+    [SerializeField] private bool autoPauseAtContact = true;
+    private Toggle contactPauseToggle;
     [SerializeField, Min(0.01f)] private float releaseDirectionLineLength = 2f;
     [SerializeField, Min(0.01f)] private float releaseDirectionLineWidth = 0.16f;
 
@@ -168,6 +182,9 @@ public class CatchPath : MonoBehaviour
         autoPauseToggle = CreateVisibilityToggle(canvas.transform, "Auto pause",
             new Vector2(395f, -110f), 140f, autoPauseOnDirectionSwitch);
         autoPauseToggle.onValueChanged.AddListener(pause => autoPauseOnDirectionSwitch = pause);
+        contactPauseToggle = CreateVisibilityToggle(canvas.transform, "Pause at contact",
+            new Vector2(395f, -150f), 152f, autoPauseAtContact);
+        contactPauseToggle.onValueChanged.AddListener(pause => autoPauseAtContact = pause);
         CreateReleaseMagnitudeText(canvas.transform);
         CreateSmoothedXVelocityText(canvas.transform);
         CreateLowestYText(canvas.transform);
@@ -512,6 +529,7 @@ public class CatchPath : MonoBehaviour
         bounceSampleIndex = -1;
         catchContactSampleIndex = -1;
         reboundSampleIndex = -1;
+        ClearPrediction();
         releaseAccelerationSampleIndex = -1;
         ClearReleaseDiagnostics();
         releaseMarker.enabled = false;
@@ -770,6 +788,20 @@ public class CatchPath : MonoBehaviour
         for (int i = 1; i < timeline.Length; i++)
             bounds.Encapsulate(transform.TransformPoint(timeline[i].Value * drawnScale));
 
+        if (showPredictedPath)
+        {
+            foreach (Vector3 predicted in predictedPositions)
+                bounds.Encapsulate(transform.TransformPoint(predicted * drawnScale));
+
+            if (renderedPredictionBounce >= 0)
+            {
+                if (incomingBounceDirection != Vector3.zero)
+                    bounds.Encapsulate(transform.TransformPoint(GetBounceArrowStart(incomingBounceDirection) * drawnScale));
+                if (averageBounceDirection != Vector3.zero)
+                    bounds.Encapsulate(transform.TransformPoint(GetBounceArrowStart(averageBounceDirection) * drawnScale));
+            }
+        }
+
         float radius = Mathf.Max(bounds.extents.magnitude, ballDiameter);
         float halfVertical = camera.fieldOfView * Mathf.Deg2Rad * 0.5f;
         float halfHorizontal = Mathf.Atan(Mathf.Tan(halfVertical) * camera.aspect);
@@ -902,6 +934,7 @@ public class CatchPath : MonoBehaviour
         if (drawnScale != pathScale)
         {
             drawnScale = pathScale;
+            UpdatePredictionLinePositions();
             FrameCatchIn3D();
             UpdatePositionLine(0);
             foreach (var point in averagePoints)
@@ -948,12 +981,10 @@ public class CatchPath : MonoBehaviour
     private void AdvancePlayback()
     {
         elapsedMs = (Time.unscaledTimeAsDouble - playbackStartedAt) * 1000.0;
-        double firstSampleTime = timeline[0].Time;
         int nextCount = visibleCount;
-        while (nextCount < timeline.Length &&
-               (playbackStepMs > 0
-                   ? retainedSampleIndices[nextCount] * playbackStepMs
-                   : timeline[nextCount].Time - firstSampleTime) <= elapsedMs)
+        int end = autoPauseAtContact && bounceSampleIndex >= visibleCount
+            ? bounceSampleIndex + 1 : timeline.Length;
+        while (nextCount < end && PlaybackSampleTimeMs(nextCount) <= elapsedMs)
             nextCount++;
 
         if (nextCount != visibleCount)
@@ -973,6 +1004,11 @@ public class CatchPath : MonoBehaviour
                 string contact = catchContactSampleIndex == bounceSampleIndex ? "Caught" :
                     reboundSampleIndex == bounceSampleIndex ? "Bounce" : "Contact";
                 AddPlaybackEvent(bounceSampleIndex, contact);
+                if (autoPauseAtContact)
+                {
+                    elapsedMs = PlaybackSampleTimeMs(bounceSampleIndex);
+                    isPlaying = false;
+                }
             }
 
             if (reboundSampleIndex != bounceSampleIndex &&
@@ -996,6 +1032,13 @@ public class CatchPath : MonoBehaviour
             isPlaying = false;
     }
 
+    private double PlaybackSampleTimeMs(int index)
+    {
+        return playbackStepMs > 0
+            ? retainedSampleIndices[index] * playbackStepMs
+            : timeline[index].Time - timeline[0].Time;
+    }
+
     private void AddAveragePoint(int lastIndex)
     {
         Vector3 position = GetAveragePointPosition(lastIndex);
@@ -1007,7 +1050,7 @@ public class CatchPath : MonoBehaviour
         var marker = CreateSphere("Average Position", averagePointMaterial);
         marker.transform.localPosition = position * drawnScale;
         marker.transform.localScale = Vector3.one * averagePointDiameter;
-        averagePoints.Add((marker.transform, position));
+        averagePoints.Add((marker.transform, position, lastIndex));
     }
 
     private Vector3 GetAveragePointPosition(int lastIndex)
@@ -1058,6 +1101,7 @@ public class CatchPath : MonoBehaviour
         bounceSampleIndex = FindBounceMagnitudePeak();
         catchContactSampleIndex = -1;
         reboundSampleIndex = -1;
+        ClearPrediction();
         if (bounceSampleIndex < 0)
             return;
 
@@ -1390,7 +1434,11 @@ public class CatchPath : MonoBehaviour
         UpdateTurnMarker(bounceMarker, bounceSampleIndex);
         UpdateImpactMagnitudeText();
         UpdateContactOutcome();
+        UpdatePredictionTrail();
         UpdateBallMagnitudeText();
+        if (contactPauseToggle.isOn != autoPauseAtContact)
+            contactPauseToggle.SetIsOnWithoutNotify(autoPauseAtContact);
+
         if (autoPauseToggle.isOn != autoPauseOnDirectionSwitch)
             autoPauseToggle.SetIsOnWithoutNotify(autoPauseOnDirectionSwitch);
 
@@ -1478,6 +1526,184 @@ public class CatchPath : MonoBehaviour
         text.Append("\nOutgoing: ")
             .Append(FormatImpactSpeed(sample + 1, Mathf.Min(timeline.Length - 1, sample + 10)));
         impactMagnitudeText.text = text.ToString();
+    }
+
+    private void UpdatePredictionTrail()
+    {
+        int bounce = reboundSampleIndex >= 0 && reboundSampleIndex < visibleCount
+            ? reboundSampleIndex : -1;
+        Vector3 direction = GetAverageBounceDirection(bounce);
+        if (bounce != renderedPredictionBounce || direction != averageBounceDirection)
+        {
+            renderedPredictionBounce = bounce;
+            averageBounceDirection = direction;
+            predictedPositions = bounce >= 0 ? PredictBouncePath(bounce) : System.Array.Empty<Vector3>();
+            if (bounce >= 0 && predictionLine == null)
+            {
+                predictionLine = CreateBounceDebugLine("Predicted Bounce Path", new Color(0.20f, 0.93f, 1f));
+                incomingBounceLine = CreateBounceDebugLine("Incoming Bounce Vector", new Color(1f, 0.55f, 0.12f));
+                averageBounceLine = CreateBounceDebugLine("Average Points Bounce Vector", new Color(0.86f, 0.48f, 1f));
+            }
+
+            UpdatePredictionLinePositions();
+            FrameCatchIn3D();
+        }
+
+        if (predictionLine != null)
+        {
+            bool arrowsVisible = showPredictedPath && bounce >= 0;
+            bool showOrange = arrowsVisible && incomingBounceDirection != Vector3.zero;
+            bool showPurple = arrowsVisible && averageBounceDirection != Vector3.zero;
+            bool showArc = arrowsVisible && predictedPositions.Length > 1;
+            if (predictionLine.enabled != showArc || incomingBounceLine.enabled != showOrange ||
+                averageBounceLine.enabled != showPurple)
+            {
+                predictionLine.enabled = showArc;
+                incomingBounceLine.enabled = showOrange;
+                averageBounceLine.enabled = showPurple;
+                FrameCatchIn3D();
+            }
+        }
+    }
+
+    private Vector3[] PredictBouncePath(int bounce)
+    {
+        incomingBounceDirection = Vector3.zero;
+        int last = bounce - 1;
+        int first = Mathf.Max(0, bounce - 5);
+        if (!TryFitImpactVelocity(first, last, out Vector3 incoming) || incoming.y >= 0f)
+        {
+            first = Mathf.Max(0, bounce - 10);
+            if (!TryFitImpactVelocity(first, last, out incoming) || incoming.y >= 0f)
+                return System.Array.Empty<Vector3>();
+        }
+
+        incomingBounceDirection = incoming.normalized;
+        if (averageBounceDirection == Vector3.zero || averageBounceDirection.y >= 0f)
+            return System.Array.Empty<Vector3>();
+
+        Vector3 reflected = Vector3.Reflect(averageBounceDirection * incoming.magnitude, Vector3.up);
+        const float gravity = 9.81f;
+        Vector3 origin = timeline[bounce].Value;
+        float landingHeight = Mathf.Min(predictionGroundY, origin.y);
+        float height = origin.y - landingHeight;
+        float duration = (reflected.y + Mathf.Sqrt(reflected.y * reflected.y + 2f * gravity * height)) / gravity;
+
+        const int segments = 40;
+        var points = new Vector3[segments + 1];
+        points[0] = origin;
+        for (int i = 1; i <= segments; i++)
+        {
+            float seconds = duration * i / segments;
+            Vector3 position = origin + reflected * seconds;
+            position.y = i == segments ? landingHeight : position.y - 0.5f * gravity * seconds * seconds;
+            points[i] = position;
+        }
+
+        return points;
+    }
+
+    private Vector3 GetAverageBounceDirection(int bounce)
+    {
+        if (bounce < 0)
+            return Vector3.zero;
+
+        Vector3 latest = Vector3.zero;
+        Vector3 earliest = Vector3.zero;
+        int count = 0;
+        for (int i = averagePoints.Count - 1; i >= 0 && count < 3; i--)
+        {
+            var point = averagePoints[i];
+            if (point.SampleIndex >= bounce)
+                continue;
+
+            if (count == 0)
+                latest = point.Position;
+
+            earliest = point.Position;
+            count++;
+        }
+
+        return count >= 2 ? (latest - earliest).normalized : Vector3.zero;
+    }
+
+    private Vector3 GetBounceArrowStart(Vector3 direction)
+    {
+        return timeline[renderedPredictionBounce].Value - direction * incomingBounceLineLength;
+    }
+
+    private LineRenderer CreateBounceDebugLine(string name, Color color)
+    {
+        var lineObject = new GameObject(name, typeof(LineRenderer));
+        lineObject.transform.SetParent(transform, false);
+        var line = lineObject.GetComponent<LineRenderer>();
+        line.useWorldSpace = false;
+        line.sharedMaterial = positionLine.sharedMaterial;
+        line.startColor = line.endColor = color;
+        line.widthMultiplier = Mathf.Max(0.04f, lineWidth * 0.40f);
+        line.sortingLayerID = positionLine.sortingLayerID;
+        line.sortingOrder = positionLine.sortingOrder + 1;
+        return line;
+    }
+
+    private void UpdatePredictionLinePositions()
+    {
+        if (predictionLine == null)
+            return;
+
+        predictionLine.positionCount = predictedPositions.Length;
+        for (int i = 0; i < predictedPositions.Length; i++)
+            predictionLine.SetPosition(i, predictedPositions[i] * drawnScale);
+        bool hasPath = predictedPositions.Length > 1;
+        predictionLine.enabled = showPredictedPath && hasPath;
+        bool hasBounce = renderedPredictionBounce >= 0;
+        SetBounceArrow(incomingBounceLine, hasBounce ? incomingBounceDirection : Vector3.zero);
+        SetBounceArrow(averageBounceLine, hasBounce ? averageBounceDirection : Vector3.zero);
+    }
+
+    private void SetBounceArrow(LineRenderer line, Vector3 direction)
+    {
+        bool hasDirection = direction != Vector3.zero;
+        line.enabled = showPredictedPath && hasDirection;
+        line.positionCount = hasDirection ? 5 : 0;
+        if (!hasDirection)
+            return;
+
+        Vector3 tip = timeline[renderedPredictionBounce].Value;
+        Vector3 viewForward = ballMagnitudeCamera != null
+            ? transform.InverseTransformDirection(ballMagnitudeCamera.transform.forward)
+            : Vector3.forward;
+        Vector3 side = Vector3.Cross(direction, viewForward);
+        if (side.sqrMagnitude < 0.0001f)
+            side = Vector3.Cross(direction, Vector3.right);
+        if (side.sqrMagnitude < 0.0001f)
+            side = Vector3.Cross(direction, Vector3.up);
+
+        float headLength = incomingBounceLineLength * 0.28f;
+        Vector3 headBase = tip - direction * headLength;
+        Vector3 wing = side.normalized * (headLength * 0.55f);
+        line.SetPosition(0, GetBounceArrowStart(direction) * drawnScale);
+        line.SetPosition(1, tip * drawnScale);
+        line.SetPosition(2, (headBase + wing) * drawnScale);
+        line.SetPosition(3, tip * drawnScale);
+        line.SetPosition(4, (headBase - wing) * drawnScale);
+    }
+
+    private void ClearPrediction()
+    {
+        renderedPredictionBounce = -1;
+        incomingBounceDirection = Vector3.zero;
+        averageBounceDirection = Vector3.zero;
+        predictedPositions = System.Array.Empty<Vector3>();
+        if (predictionLine != null)
+        {
+            predictionLine.positionCount = 0;
+            predictionLine.enabled = false;
+            incomingBounceLine.positionCount = 0;
+            incomingBounceLine.enabled = false;
+            averageBounceLine.positionCount = 0;
+            averageBounceLine.enabled = false;
+        }
     }
 
     private void UpdateContactOutcome()
@@ -1586,6 +1812,12 @@ public class CatchPath : MonoBehaviour
     {
         ClearReleaseDiagnostics();
         ClearAveragePoints();
+        if (predictionLine != null)
+            Destroy(predictionLine.gameObject);
+        if (incomingBounceLine != null)
+            Destroy(incomingBounceLine.gameObject);
+        if (averageBounceLine != null)
+            Destroy(averageBounceLine.gameObject);
         Destroy(accelerationGraphTexture);
         Destroy(ballMarkerMaterial);
         Destroy(releaseMarkerMaterial);
