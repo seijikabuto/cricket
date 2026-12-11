@@ -52,6 +52,7 @@ public partial class CatchPath : MonoBehaviour
     private float displayedMinimumDistance;
     private readonly HashSet<int> spikeSamples = new HashSet<int>();
     private int secondMagnitudeSpikeIndex = -1;
+    private int preSpikeLowIndex = -1;
     [SerializeField] private GameObject standingModel;
     [SerializeField] private GameObject crouchModelPrefab;
     [SerializeField, Min(0.01f)] private float crouchDurationSeconds = 0.35f;
@@ -148,6 +149,7 @@ public partial class CatchPath : MonoBehaviour
     private RectTransform accelerationGraphCursor;
     private RectTransform accelerationGraphRelease;
     private RectTransform accelerationGraphSecondPeak;
+    private RectTransform accelerationGraphPreSpikeLow;
     private RectTransform accelerationGraphSelection;
     private TMP_Text accelerationGraphYReading;
     private TMP_Text accelerationGraphDuration;
@@ -160,6 +162,14 @@ public partial class CatchPath : MonoBehaviour
     private int visibleCount;
     [SerializeField, Tooltip("Video seconds at the first recorded tracking sample.")]
     private float catchVideoOffsetSeconds;
+    [System.Serializable]
+    private struct CatchVideoLink
+    {
+        public int catchId;
+        public VideoClip video;
+    }
+
+    [SerializeField] private List<CatchVideoLink> catchVideos = new List<CatchVideoLink>();
     private VideoPlayer catchVideoPlayer;
     private RawImage catchVideoImage;
     private TMP_Text catchVideoStatus;
@@ -557,12 +567,6 @@ public partial class CatchPath : MonoBehaviour
         crouchUntil = 0;
         ClearAveragePoints();
         distanceTraveled = 0f;
-        releaseSampleIndex = -1;
-        spikeSamples.Clear();
-        secondMagnitudeSpikeIndex = -1;
-        bounceAverageHeights.Clear();
-        spikeSampleIndex = -1;
-        releaseAccelerationSampleIndex = -1;
         ClearReleaseDiagnostics();
         releaseMarker.enabled = false;
         targetXVelocity = null;
@@ -636,6 +640,26 @@ public partial class CatchPath : MonoBehaviour
         pausedVideoTime = double.NaN;
         catchVideoPlayer.externalReferenceTime = 0;
 
+        int linkIndex = catchVideos.FindIndex(link => link.catchId == catchId);
+        if (linkIndex >= 0)
+        {
+            var clip = catchVideos[linkIndex].video;
+            hasCatchVideo = clip != null;
+            if (!hasCatchVideo)
+            {
+                catchVideoStatus.text = $"Catch {catchId} · No video";
+                return;
+            }
+
+            catchVideoStatus.text = $"Catch {catchId} · Loading {clip.name}";
+            catchVideoPlayer.source = VideoSource.VideoClip;
+            catchVideoPlayer.clip = clip;
+            catchVideoPlayer.Prepare();
+            return;
+        }
+
+        catchVideoPlayer.source = VideoSource.Url;
+        catchVideoPlayer.clip = null;
         string folder = Application.isEditor ? Application.dataPath : Application.streamingAssetsPath;
         string file = System.IO.Path.Combine(folder, "Videos Catches", $"catch_{catchId:00}_iphone15.mp4");
         hasCatchVideo = System.IO.File.Exists(file);
@@ -716,7 +740,7 @@ public partial class CatchPath : MonoBehaviour
         accelerationGraphStatus = CreateGraphText(rect, "", 273f, 10f, 145f, 20f, 14f);
         accelerationGraphStatus.alignment = TextAlignmentOptions.TopRight;
         CreateGraphText(rect,
-            "<color=#E8CCFF>Magnitude</color>   <color=#F58AD5>AX</color>   <color=#AA83FF>AY</color>   <color=#8F9EFF>AZ</color>   <color=#FF55C8>Release</color>",
+            "<color=#E8CCFF>Magnitude</color>   <color=#F58AD5>AX</color>   <color=#AA83FF>AY</color>   <color=#8F9EFF>AZ</color>   <color=#FF55C8>Release</color>   <color=#58F2B0>Pre-spike low</color>",
             12f, 35f, 405f, 20f, 14f);
         accelerationGraphScale = CreateGraphText(rect, "", 12f, 246f, 170f, 18f, 12f);
         accelerationGraphDuration = CreateGraphText(rect, "", 204f, 246f, 214f, 18f, 12f);
@@ -761,10 +785,12 @@ public partial class CatchPath : MonoBehaviour
         accelerationGraphRelease = CreateGraphMarker(plotRect, "Release", new Color(1f, 0.33f, 0.78f));
         accelerationGraphSecondPeak = CreateGraphMarker(plotRect, "Second Magnitude Peak", new Color(1f, 0.72f, 0.18f));
         accelerationGraphSecondPeak.sizeDelta = new Vector2(4f, 0f);
+        accelerationGraphPreSpikeLow = CreateGraphMarker(plotRect, "Pre-spike Low", new Color32(88, 242, 176, 255));
         accelerationGraphSelection = CreateGraphMarker(plotRect, "Selected Sample", new Color(0.4f, 0.86f, 1f));
         accelerationGraphCursor = CreateGraphMarker(plotRect, "Playback Cursor", Color.white);
         SetUpGraphZoom();
         CreatePeakClassificationPanel(rect);
+        CreatePositionGraph(rect);
     }
 
     private void CreatePeakClassificationPanel(RectTransform timelinePanel)
@@ -775,14 +801,14 @@ public partial class CatchPath : MonoBehaviour
         rect.anchorMin = rect.anchorMax = new Vector2(0f, 1f);
         rect.pivot = Vector2.zero;
         rect.anchoredPosition = new Vector2(0f, 8f);
-        rect.sizeDelta = new Vector2(timelinePanel.sizeDelta.x, 105f);
+        rect.sizeDelta = new Vector2(timelinePanel.sizeDelta.x, 124f);
         var background = panel.GetComponent<Image>();
         background.color = timelinePanel.GetComponent<Image>().color;
         background.raycastTarget = false;
 
         peakClassificationTitle = CreateGraphText(rect, "", 12f, 4f, 406f, 46f, 36f);
         peakClassificationTitle.fontStyle = FontStyles.Bold;
-        peakClassificationDetail = CreateGraphText(rect, "", 12f, 51f, 406f, 46f, 15f);
+        peakClassificationDetail = CreateGraphText(rect, "", 12f, 51f, 406f, 65f, 15f);
     }
 
     private TMP_Text CreateGraphText(Transform panel, string caption, float left, float top, float width,
@@ -955,6 +981,8 @@ public partial class CatchPath : MonoBehaviour
         }
 
         catchIds = ids.ToArray();
+        if (catchIds.Length > 0 && !ids.Contains(catchId))
+            catchId = catchIds[0];
     }
 
     private void ChangeCatch(int direction)
@@ -990,11 +1018,14 @@ public partial class CatchPath : MonoBehaviour
         {
             RefreshAcceleration();
             DrawAccelerationGraph();
-            RefreshPostReleaseMagnitudePeaks();
+            RefreshTimelineEvents();
         }
 
         if (displayedMinimumDistance != minimumDirectionSwitchDistance)
+        {
             RefreshLowestY();
+            RefreshTimelineEvents();
+        }
 
         positionLine.widthMultiplier = lineWidth;
         if (drawnPurplePointSpacing != minimumPurplePointSpacing)
@@ -1032,8 +1063,7 @@ public partial class CatchPath : MonoBehaviour
             if (visibleCount == 0)
             {
                 playbackStepMs = hasCatchVideo ? 0 : stepTime * 1000.0;
-                releaseSampleIndex = FindReleaseSample();
-                RefreshPostReleaseMagnitudePeaks();
+                RefreshTimelineEvents();
             }
 
             playbackStartedAt = Time.unscaledTimeAsDouble - elapsedMs / 1000.0;
@@ -1082,8 +1112,7 @@ public partial class CatchPath : MonoBehaviour
         if (visibleCount == 0)
         {
             playbackStepMs = hasCatchVideo ? 0 : stepTime * 1000.0;
-            releaseSampleIndex = FindReleaseSample();
-            RefreshPostReleaseMagnitudePeaks();
+            RefreshTimelineEvents();
         }
 
         elapsedMs = PlaybackSampleTimeMs(index);
@@ -1210,11 +1239,28 @@ public partial class CatchPath : MonoBehaviour
         return magnitude - baseline / baselineSamples >= spikeMinimumMagnitudeRise;
     }
 
+    private void RefreshTimelineEvents()
+    {
+        int previousRelease = releaseSampleIndex;
+        releaseSampleIndex = FindReleaseSample();
+        RefreshPostReleaseMagnitudePeaks();
+
+        if (previousRelease != releaseSampleIndex)
+        {
+            RebuildAveragePoints();
+            ClearReleaseDiagnostics();
+            releaseMarker.enabled = releaseSampleIndex >= 0 && releaseSampleIndex < visibleCount;
+            if (releaseMarker.enabled)
+                ShowReleaseDiagnostics(releaseSampleIndex);
+        }
+    }
+
     private void RefreshPostReleaseMagnitudePeaks()
     {
         displayedPeakClassification = -3;
         spikeSamples.Clear();
         secondMagnitudeSpikeIndex = -1;
+        preSpikeLowIndex = -1;
         bounceAverageHeights.Clear();
         spikeSampleIndex = -1;
         if (releaseSampleIndex < 0 || accelerationBySample == null)
@@ -1251,7 +1297,10 @@ public partial class CatchPath : MonoBehaviour
             spikeSamples.Add(i);
             // The release pulse is the first magnitude peak.
             if (spikeSamples.Count == 1)
+            {
                 secondMagnitudeSpikeIndex = i;
+                preSpikeLowIndex = FindPreSpikeLow(i);
+            }
 
             if (!TryGetPeakAverageHeight(i, out float averageHeight) ||
                 Mathf.Abs(averageHeight) > bounceGroundTolerance)
@@ -1673,8 +1722,35 @@ public partial class CatchPath : MonoBehaviour
         string threePointReading = float.IsFinite(meanAroundSpike)
             ? System.FormattableString.Invariant($"{meanAroundSpike:0.000} m")
             : "unavailable";
+        string dipReading = FormatPreSpikeDip(sample);
         peakClassificationDetail.text = System.FormattableString.Invariant(
-            $"Spike Y {spikeY:0.000} m · 3-point mean Y {threePointReading}\nTest: 5-point mean Y {meanY:0.000} m · Ground band ±{bounceGroundTolerance:0.000} m");
+            $"Spike Y {spikeY:0.000} m · 3-point mean Y {threePointReading}\n{dipReading}\nTest: 5-point mean Y {meanY:0.000} m · Ground band ±{bounceGroundTolerance:0.000} m");
+    }
+
+    private int FindPreSpikeLow(int spikeIndex)
+    {
+        const double lookbackMs = 200;
+        double spikeTime = timeline[spikeIndex].Time;
+        int lowestIndex = -1;
+        for (int i = spikeIndex - 1; i >= 0 && spikeTime - timeline[i].Time <= lookbackMs; i--)
+        {
+            float height = timeline[i].Value.y;
+            if (float.IsFinite(height) && (lowestIndex < 0 || height < timeline[lowestIndex].Value.y))
+                lowestIndex = i;
+        }
+
+        return lowestIndex;
+    }
+
+    private string FormatPreSpikeDip(int spikeIndex)
+    {
+        if (preSpikeLowIndex < 0)
+            return "Pre-spike low Y unavailable (200 ms window)";
+
+        var lowest = timeline[preSpikeLowIndex];
+        double leadTime = timeline[spikeIndex].Time - lowest.Time;
+        return System.FormattableString.Invariant(
+            $"Pre-spike low Y {lowest.Value.y:0.000} m · {leadTime:0} ms before spike");
     }
 
     private void UpdateImpactMagnitudeText()
@@ -1825,6 +1901,7 @@ public partial class CatchPath : MonoBehaviour
         if (predictedBounceLine != null)
             Destroy(predictedBounceLine.gameObject);
         Destroy(accelerationGraphTexture);
+        Destroy(positionGraphTexture);
         Destroy(ballMarkerMaterial);
         Destroy(releaseMarkerMaterial);
         Destroy(averagePointMaterial);
@@ -1870,6 +1947,7 @@ public partial class CatchPath : MonoBehaviour
         RefreshAcceleration();
         DrawAccelerationGraph();
         RefreshLowestY();
+        RefreshTimelineEvents();
 
         if (accelerationArrow != null)
             accelerationArrow.localRotation = Quaternion.identity;

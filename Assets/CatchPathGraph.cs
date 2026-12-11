@@ -3,6 +3,7 @@ using TMPro;
 using UnityEngine;
 using UnityEngine.EventSystems;
 using UnityEngine.InputSystem;
+using UnityEngine.UI;
 
 public partial class CatchPath
 {
@@ -11,6 +12,58 @@ public partial class CatchPath
     private int graphSelectedSample = -1;
     private int graphFollowedSample = -1;
     private int lastGraphSecondPeak = -2;
+    private int lastGraphPreSpikeLow = -2;
+
+    private RawImage positionGraphPlot;
+    private Texture2D positionGraphTexture;
+    private TMP_Text positionGraphReading;
+    private TMP_Text positionGraphRange;
+    private RectTransform positionGraphCursor;
+    private RectTransform positionGraphRelease;
+    private RectTransform positionGraphSecondPeak;
+    private RectTransform positionGraphPreSpikeLow;
+    private RectTransform positionGraphSelection;
+
+    private void CreatePositionGraph(RectTransform accelerationPanel)
+    {
+        var panel = new GameObject("Y Position Over Time", typeof(RectTransform), typeof(Image));
+        panel.transform.SetParent(accelerationPanel, false);
+        var rect = panel.GetComponent<RectTransform>();
+        rect.anchorMin = rect.anchorMax = new Vector2(0f, 1f);
+        rect.pivot = Vector2.zero;
+        rect.anchoredPosition = new Vector2(0f, 140f);
+        rect.sizeDelta = new Vector2(accelerationPanel.sizeDelta.x, 186f);
+        var background = panel.GetComponent<Image>();
+        background.color = accelerationPanel.GetComponent<Image>().color;
+        background.raycastTarget = false;
+
+        CreateGraphText(rect, "Y Position Over Time", 12f, 8f, 200f, 22f, 16f);
+        positionGraphReading = CreateGraphText(rect, "", 218f, 8f, 200f, 22f, 14f);
+        positionGraphReading.alignment = TextAlignmentOptions.TopRight;
+        positionGraphRange = CreateGraphText(rect, "", 12f, 162f, 406f, 20f, 13f);
+        var plot = new GameObject("Recorded Y Positions", typeof(RectTransform), typeof(RawImage));
+        plot.transform.SetParent(rect, false);
+        positionGraphPlot = plot.GetComponent<RawImage>();
+        positionGraphPlot.raycastTarget = false;
+        var plotRect = positionGraphPlot.rectTransform;
+        plotRect.anchorMin = plotRect.anchorMax = plotRect.pivot = new Vector2(0f, 1f);
+        plotRect.anchoredPosition = new Vector2(12f, -33f);
+        plotRect.sizeDelta = new Vector2(406f, 124f);
+        positionGraphTexture = new Texture2D(GraphWidth, GraphHeight, TextureFormat.RGBA32, false)
+        {
+            name = "Y Position Graph",
+            filterMode = FilterMode.Point,
+            wrapMode = TextureWrapMode.Clamp
+        };
+        positionGraphPlot.texture = positionGraphTexture;
+
+        positionGraphRelease = CreateGraphMarker(plotRect, "Release", new Color(1f, 0.33f, 0.78f));
+        positionGraphSecondPeak = CreateGraphMarker(plotRect, "Second Magnitude Peak", new Color(1f, 0.72f, 0.18f));
+        positionGraphSecondPeak.sizeDelta = new Vector2(4f, 0f);
+        positionGraphPreSpikeLow = CreateGraphMarker(plotRect, "Pre-spike Low", new Color32(88, 242, 176, 255));
+        positionGraphSelection = CreateGraphMarker(plotRect, "Selected Sample", new Color(0.4f, 0.86f, 1f));
+        positionGraphCursor = CreateGraphMarker(plotRect, "Playback Cursor", Color.white);
+    }
 
     private void SetUpGraphZoom()
     {
@@ -90,7 +143,8 @@ public partial class CatchPath
 
         SeekPlayback(nearest);
         graphSelectedSample = nearest;
-        SetGraphMarker(accelerationGraphSelection, nearest);
+        SetGraphMarker(accelerationGraphSelection, accelerationGraphPlot.enabled ? nearest : -1);
+        SetGraphMarker(positionGraphSelection, nearest);
         double seconds = (timeline[nearest].Time - startTime) / 1000.0;
         accelerationGraphYReading.text = System.FormattableString.Invariant(
             $"Selected {seconds:0.000} s   ·   Y position {timeline[nearest].Value.y:0.00000} m");
@@ -109,8 +163,9 @@ public partial class CatchPath
 
     private void RedrawAccelerationGraph()
     {
+        RedrawPositionGraph();
         lastGraphSample = lastGraphRelease = -2;
-        lastGraphSecondPeak = -2;
+        lastGraphSecondPeak = lastGraphPreSpikeLow = -2;
         bool hasData = accelerationBySample != null && accelerationBySample.Length > 0;
         accelerationGraphPlot.enabled = hasData;
         accelerationGraphScale.text = string.Empty;
@@ -164,18 +219,7 @@ public partial class CatchPath
             high += padding;
         }
 
-        var pixels = new Color32[GraphWidth * GraphHeight];
-        Color32 surface = new Color32(15, 9, 23, 255);
-        Color32 grid = new Color32(54, 35, 77, 255);
-        for (int y = 0; y < GraphHeight; y++)
-        {
-            for (int x = 0; x < GraphWidth; x++)
-            {
-                bool isGrid = y == GraphHeight / 4 || y == GraphHeight / 2 || y == GraphHeight * 3 / 4 ||
-                    x % (GraphWidth / 4) == 0;
-                pixels[y * GraphWidth + x] = isGrid ? grid : surface;
-            }
-        }
+        var pixels = CreateGraphGrid();
 
         if (zoomed && low < 0f && high > 0f)
         {
@@ -206,6 +250,75 @@ public partial class CatchPath
         accelerationGraphDuration.text = zoomed
             ? System.FormattableString.Invariant($"{graphViewStart * duration:0.000} to {viewEnd * duration:0.000} s")
             : System.FormattableString.Invariant($"0 to {duration:0.000} s recorded");
+    }
+
+    private void RedrawPositionGraph()
+    {
+        positionGraphPlot.enabled = timeline.Length > 0;
+        SetGraphMarker(positionGraphSelection, graphSelectedSample);
+        if (!positionGraphPlot.enabled)
+        {
+            positionGraphRange.text = "";
+            return;
+        }
+
+        float viewEnd = graphViewStart + graphViewSpan;
+        float low = float.PositiveInfinity;
+        float high = float.NegativeInfinity;
+        var segments = new List<(Vector2 From, Vector2 To)>();
+        for (int i = 0; i < timeline.Length; i++)
+        {
+            var to = new Vector2(GraphTimeFraction(i), timeline[i].Value.y);
+            var from = i == 0 ? to : new Vector2(GraphTimeFraction(i - 1), timeline[i - 1].Value.y);
+            if (!float.IsFinite(from.y) || !float.IsFinite(to.y) || to.x < graphViewStart || from.x > viewEnd)
+                continue;
+
+            Vector2 clippedFrom = from.x < graphViewStart
+                ? Vector2.Lerp(from, to, Mathf.InverseLerp(from.x, to.x, graphViewStart)) : from;
+            Vector2 clippedTo = to.x > viewEnd
+                ? Vector2.Lerp(from, to, Mathf.InverseLerp(from.x, to.x, viewEnd)) : to;
+            segments.Add((clippedFrom, clippedTo));
+            low = Mathf.Min(low, clippedFrom.y, clippedTo.y);
+            high = Mathf.Max(high, clippedFrom.y, clippedTo.y);
+        }
+
+        var pixels = CreateGraphGrid();
+        if (segments.Count > 0)
+        {
+            float padding = Mathf.Max((high - low) * 0.08f, 0.01f);
+            low -= padding;
+            high += padding;
+            var trace = new Color32(232, 204, 255, 255);
+            foreach (var segment in segments)
+            {
+                Vector2Int from = GraphPixel(segment.From, low, high);
+                Vector2Int to = GraphPixel(segment.To, low, high);
+                DrawGraphSegment(pixels, from.x, from.y, to.x, to.y, trace);
+            }
+        }
+
+        positionGraphTexture.SetPixels32(pixels);
+        positionGraphTexture.Apply();
+        double duration = (timeline[timeline.Length - 1].Time - timeline[0].Time) / 1000.0;
+        positionGraphRange.text = segments.Count == 0 ? "No Y samples in view" :
+            System.FormattableString.Invariant($"Y {low:0.00} to {high:0.00} m   ·   {graphViewStart * duration:0.000} to {viewEnd * duration:0.000} s");
+    }
+
+    private static Color32[] CreateGraphGrid()
+    {
+        var pixels = new Color32[GraphWidth * GraphHeight];
+        Color32 surface = new Color32(15, 9, 23, 255);
+        Color32 grid = new Color32(54, 35, 77, 255);
+        for (int y = 0; y < GraphHeight; y++)
+        {
+            for (int x = 0; x < GraphWidth; x++)
+            {
+                bool isGrid = y == GraphHeight / 4 || y == GraphHeight / 2 || y == GraphHeight * 3 / 4 ||
+                    x % (GraphWidth / 4) == 0;
+                pixels[y * GraphWidth + x] = isGrid ? grid : surface;
+            }
+        }
+        return pixels;
     }
 
     private float GraphValue(int index, int channel)
@@ -267,7 +380,7 @@ public partial class CatchPath
             SetGraphView(0f, 1f);
 
         bool hasData = accelerationGraphPlot.enabled;
-        int sample = hasData ? visibleCount - 1 : -1;
+        int sample = visibleCount - 1;
         int release = hasData ? releaseSampleIndex : -1;
 
         if (sample != graphFollowedSample)
@@ -283,7 +396,10 @@ public partial class CatchPath
 
         if (sample != lastGraphSample)
         {
-            SetGraphMarker(accelerationGraphCursor, sample);
+            SetGraphMarker(accelerationGraphCursor, hasData ? sample : -1);
+            SetGraphMarker(positionGraphCursor, sample);
+            positionGraphReading.text = sample < 0 ? (timeline.Length == 0 ? "No position data" : "Ready") :
+                System.FormattableString.Invariant($"Y {timeline[sample].Value.y:0.000} m");
             accelerationGraphStatus.text = !hasData ? "No aligned data" : sample < 0 ? "Ready" :
                 System.FormattableString.Invariant($"At {(timeline[sample].Time - timeline[0].Time) / 1000.0:0.000} s");
             lastGraphSample = sample;
@@ -292,6 +408,7 @@ public partial class CatchPath
         if (release != lastGraphRelease)
         {
             SetGraphMarker(accelerationGraphRelease, release);
+            SetGraphMarker(positionGraphRelease, release);
             lastGraphRelease = release;
         }
 
@@ -299,7 +416,16 @@ public partial class CatchPath
         if (secondPeak != lastGraphSecondPeak)
         {
             SetGraphMarker(accelerationGraphSecondPeak, secondPeak);
+            SetGraphMarker(positionGraphSecondPeak, secondPeak);
             lastGraphSecondPeak = secondPeak;
+        }
+
+        int preSpikeLow = hasData ? preSpikeLowIndex : -1;
+        if (preSpikeLow != lastGraphPreSpikeLow)
+        {
+            SetGraphMarker(accelerationGraphPreSpikeLow, preSpikeLow);
+            SetGraphMarker(positionGraphPreSpikeLow, preSpikeLow);
+            lastGraphPreSpikeLow = preSpikeLow;
         }
     }
 
