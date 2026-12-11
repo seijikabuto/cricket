@@ -7,9 +7,10 @@ using UnityEngine.InputSystem;
 using UnityEngine.InputSystem.UI;
 using UnityEngine.EventSystems;
 using UnityEngine.UI;
+using UnityEngine.Video;
 
 [RequireComponent(typeof(LineRenderer))]
-public class CatchPath : MonoBehaviour
+public partial class CatchPath : MonoBehaviour
 {
     public TextAsset samples;
     public TextAsset accelerationSamples;
@@ -17,7 +18,7 @@ public class CatchPath : MonoBehaviour
     [SerializeField, Min(0.01f)] private float pathScale = 1f;
     [SerializeField, Min(0.01f), Tooltip("Arrow length at an acceleration magnitude of 1.")] private float arrowLength = 0.25f;
     public int catchId = 1;
-    [SerializeField, Min(0f), Tooltip("Seconds per point. Zero uses the recorded timestamps. Applied when playback starts from the beginning.")]
+    [SerializeField, Min(0f), Tooltip("Seconds per point for catches without a video. Zero uses the recorded timestamps.")]
     private float stepTime = 0f;
 
     [SerializeField] private TMP_Text catchNumberText;
@@ -44,26 +45,10 @@ public class CatchPath : MonoBehaviour
     private TMP_Text smoothedXVelocityText;
     private TMP_Text lowestYText;
     private TMP_Text impactMagnitudeText;
-    private TMP_Text contactOutcomeText;
-    private int catchContactSampleIndex = -1;
-    [SerializeField] private bool showPredictedPath = true;
-    [SerializeField, Tooltip("Assumed ground height in recorded metres for the predicted path.")]
-    private float predictionGroundY;
-
-    private LineRenderer predictionLine;
-    private LineRenderer incomingBounceLine;
-    private LineRenderer averageBounceLine;
-    private Vector3 averageBounceDirection;
-    private Vector3 incomingBounceDirection;
-    [SerializeField, Min(0.01f)] private float incomingBounceLineLength = 1f;
-    private Vector3[] predictedPositions = System.Array.Empty<Vector3>();
-    private int renderedPredictionBounce = -1;
-    private int reboundSampleIndex = -1;
-    [SerializeField, Range(0.05f, 0.95f), Tooltip("Maximum outgoing speed divided by incoming speed to count as a catch.")]
-    private float catchSpeedRetention = 0.25f;
     private int displayedImpactSample = -2;
     private float displayedMinimumDistance;
-    private int bounceSampleIndex = -1;
+    private readonly HashSet<int> spikeSamples = new HashSet<int>();
+    private int spikeSampleIndex = -1;
     private int lowestYSampleIndex = -1;
     private float smoothedXVelocity;
     private float? targetXVelocity;
@@ -87,9 +72,9 @@ public class CatchPath : MonoBehaviour
     [SerializeField, Range(0f, 1f), Tooltip("Minimum prominence relative to the strongest motion-qualified release peak.")]
     private float releasePeakRelativeProminence = 0.35f;
     [SerializeField, Min(0f), Tooltip("Minimum magnitude rise above the previous five retained samples.")]
-    private float bounceMinimumMagnitudeRise = 0.2f;
+    [UnityEngine.Serialization.FormerlySerializedAs("bounceMinimumMagnitudeRise")] private float spikeMinimumMagnitudeRise = 0.2f;
     [SerializeField, Min(0f), Tooltip("Recorded milliseconds to ignore after the release pulse.")]
-    private float bounceReleaseIgnoreMs = 75f;
+    [UnityEngine.Serialization.FormerlySerializedAs("bounceReleaseIgnoreMs")] private float spikeReleaseIgnoreMs = 75f;
 
     private MeshRenderer ballMarker;
     private TMP_Text ballMagnitudeText;
@@ -99,7 +84,7 @@ public class CatchPath : MonoBehaviour
     [SerializeField, Min(0.01f)] private float ballMagnitudeFollowSpeed = 8f;
     private float? displayedBallMagnitude;
     private MeshRenderer releaseMarker;
-    private MeshRenderer bounceMarker;
+    private MeshRenderer spikeMarker;
     private int releaseSampleIndex = -1;
     private int releaseAccelerationSampleIndex = -1;
     private TMP_Text releaseMagnitudeText;
@@ -109,12 +94,10 @@ public class CatchPath : MonoBehaviour
     private Toggle releaseDirectionToggle;
     [SerializeField] private bool autoPauseOnDirectionSwitch = true;
     private Toggle autoPauseToggle;
-    [SerializeField] private bool autoPauseAtContact = true;
-    private Toggle contactPauseToggle;
+    [SerializeField, UnityEngine.Serialization.FormerlySerializedAs("autoPauseAtContact")] private bool autoPauseAtSpike = true;
+    private Toggle spikePauseToggle;
     [SerializeField, Min(0.01f)] private float releaseDirectionLineLength = 2f;
     [SerializeField, Min(0.01f)] private float releaseDirectionLineWidth = 0.16f;
-
-
 
     private Material ballMarkerMaterial;
     private Material releaseMarkerMaterial;
@@ -145,6 +128,8 @@ public class CatchPath : MonoBehaviour
     private RawImage accelerationGraphPlot;
     private RectTransform accelerationGraphCursor;
     private RectTransform accelerationGraphRelease;
+    private RectTransform accelerationGraphSelection;
+    private TMP_Text accelerationGraphYReading;
     private TMP_Text accelerationGraphDuration;
     private TMP_Text accelerationGraphStatus;
     private TMP_Text accelerationGraphScale;
@@ -153,6 +138,13 @@ public class CatchPath : MonoBehaviour
     private const int GraphWidth = 640;
     private const int GraphHeight = 220;
     private int visibleCount;
+    [SerializeField, Tooltip("Video seconds at the first recorded tracking sample.")]
+    private float catchVideoOffsetSeconds;
+    private VideoPlayer catchVideoPlayer;
+    private RawImage catchVideoImage;
+    private TMP_Text catchVideoStatus;
+    private bool hasCatchVideo;
+    private double pausedVideoTime = double.NaN;
     private bool isPlaying;
     private double elapsedMs;
     private double playbackStepMs;
@@ -161,13 +153,14 @@ public class CatchPath : MonoBehaviour
     private void Start()
     {
         positionLine = GetComponent<LineRenderer>();
+        ApplyScenePalette();
         var canvas = new GameObject("Catch Playback UI", typeof(RectTransform), typeof(Canvas),
             typeof(CanvasScaler), typeof(GraphicRaycaster));
         canvas.transform.SetParent(transform, false);
         canvas.GetComponent<Canvas>().renderMode = RenderMode.ScreenSpaceOverlay;
         var scaler = canvas.GetComponent<CanvasScaler>();
         scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
-        scaler.referenceResolution = new Vector2(1000f, 720f);
+        scaler.referenceResolution = new Vector2(1360f, 720f);
         scaler.screenMatchMode = CanvasScaler.ScreenMatchMode.Expand;
 
         if (catchNumberText == null)
@@ -182,26 +175,28 @@ public class CatchPath : MonoBehaviour
         autoPauseToggle = CreateVisibilityToggle(canvas.transform, "Auto pause",
             new Vector2(395f, -110f), 140f, autoPauseOnDirectionSwitch);
         autoPauseToggle.onValueChanged.AddListener(pause => autoPauseOnDirectionSwitch = pause);
-        contactPauseToggle = CreateVisibilityToggle(canvas.transform, "Pause at contact",
-            new Vector2(395f, -150f), 152f, autoPauseAtContact);
-        contactPauseToggle.onValueChanged.AddListener(pause => autoPauseAtContact = pause);
+        spikePauseToggle = CreateVisibilityToggle(canvas.transform, "Pause at spike",
+            new Vector2(395f, -150f), 152f, autoPauseAtSpike);
+        spikePauseToggle.onValueChanged.AddListener(pause => autoPauseAtSpike = pause);
         CreateReleaseMagnitudeText(canvas.transform);
         CreateSmoothedXVelocityText(canvas.transform);
         CreateLowestYText(canvas.transform);
         impactMagnitudeText = CreateGraphText(canvas.transform, "", 20f, 225f, 360f, 300f, 16f);
         impactMagnitudeText.gameObject.name = "Magnitude Before Spike";
-        contactOutcomeText = CreateGraphText(canvas.transform, "", 20f, 535f, 425f, 34f, 20f);
-        contactOutcomeText.gameObject.name = "Contact Outcome";
-        contactOutcomeText.fontStyle = FontStyles.Bold;
         playbackEventEntries = CreatePlaybackList(canvas.transform, "Playback events", -20f);
         xVelocityEntries = CreatePlaybackList(canvas.transform, "X velocity (units/s)", -220f);
         CreateAccelerationGraph(canvas.transform);
+        CreateCatchVideoPanel(canvas.transform);
         CreateBallMarker();
         CreateBallMagnitudeText((RectTransform)canvas.transform);
         positionLine.useWorldSpace = false;
         var gradient = positionLine.colorGradient;
         gradient.mode = GradientMode.Blend;
-        gradient.SetKeys(gradient.colorKeys, new[]
+        gradient.SetKeys(new[]
+        {
+            new GradientColorKey(new Color(0.53f, 0.26f, 0.92f), 0f),
+            new GradientColorKey(new Color(0.88f, 0.68f, 1f), 1f)
+        }, new[]
         {
             new GradientAlphaKey(0f, 0f),
             new GradientAlphaKey(1f, 1f)
@@ -209,6 +204,22 @@ public class CatchPath : MonoBehaviour
         positionLine.colorGradient = gradient;
         RefreshCatchIds();
         RefreshPath();
+    }
+
+    private void ApplyScenePalette()
+    {
+        var camera = Camera.main;
+        if (camera != null)
+            camera.backgroundColor = new Color(0.023f, 0.012f, 0.037f);
+
+        var ground = GameObject.Find("Ground Plane");
+        if (ground != null && ground.TryGetComponent<Renderer>(out var renderer))
+        {
+            var properties = new MaterialPropertyBlock();
+            renderer.GetPropertyBlock(properties);
+            properties.SetColor("_BaseColor", new Color(0.115f, 0.058f, 0.175f));
+            renderer.SetPropertyBlock(properties);
+        }
     }
 
     private TMP_Text CreateCatchNumberText(Transform canvas)
@@ -243,7 +254,7 @@ public class CatchPath : MonoBehaviour
         rect.anchoredPosition = position;
         rect.sizeDelta = new Vector2(width, 34f);
         var background = toggleObject.GetComponent<Image>();
-        background.color = new Color(0.12f, 0.16f, 0.21f, 0.95f);
+        background.color = new Color(0.105f, 0.055f, 0.16f, 0.97f);
 
         var indicatorObject = new GameObject("Checked", typeof(RectTransform), typeof(Image));
         indicatorObject.transform.SetParent(rect, false);
@@ -252,7 +263,7 @@ public class CatchPath : MonoBehaviour
         indicatorRect.anchoredPosition = new Vector2(17f, 0f);
         indicatorRect.sizeDelta = new Vector2(14f, 14f);
         var indicator = indicatorObject.GetComponent<Image>();
-        indicator.color = new Color(0.25f, 0.9f, 0.75f);
+        indicator.color = new Color(0.68f, 0.37f, 1f);
         indicator.raycastTarget = false;
 
         var labelObject = new GameObject("Label", typeof(RectTransform), typeof(TextMeshProUGUI));
@@ -298,7 +309,7 @@ public class CatchPath : MonoBehaviour
         panelRect.anchorMin = panelRect.anchorMax = panelRect.pivot = Vector2.one;
         panelRect.anchoredPosition = new Vector2(rightOffset, topOffset);
         panelRect.sizeDelta = new Vector2(240f, 190f);
-        panel.GetComponent<Image>().color = new Color(0.12f, 0.16f, 0.21f, 0.95f);
+        panel.GetComponent<Image>().color = new Color(0.105f, 0.055f, 0.16f, 0.97f);
 
         var titleObject = new GameObject("Title", typeof(RectTransform), typeof(TextMeshProUGUI));
         titleObject.transform.SetParent(panelRect, false);
@@ -526,10 +537,8 @@ public class CatchPath : MonoBehaviour
         ClearAveragePoints();
         distanceTraveled = 0f;
         releaseSampleIndex = -1;
-        bounceSampleIndex = -1;
-        catchContactSampleIndex = -1;
-        reboundSampleIndex = -1;
-        ClearPrediction();
+        spikeSamples.Clear();
+        spikeSampleIndex = -1;
         releaseAccelerationSampleIndex = -1;
         ClearReleaseDiagnostics();
         releaseMarker.enabled = false;
@@ -550,6 +559,124 @@ public class CatchPath : MonoBehaviour
         xVelocityEntries.anchoredPosition = Vector2.zero;
     }
 
+    private void CreateCatchVideoPanel(Transform canvas)
+    {
+        var panel = new GameObject("Catch Video", typeof(RectTransform), typeof(Image), typeof(VideoPlayer));
+        panel.transform.SetParent(canvas, false);
+        var rect = (RectTransform)panel.transform;
+        rect.anchorMin = rect.anchorMax = new Vector2(0.5f, 0f);
+        rect.pivot = new Vector2(0.5f, 0f);
+        rect.anchoredPosition = new Vector2(-10f, 20f);
+        rect.sizeDelta = new Vector2(450f, 258f);
+        var background = panel.GetComponent<Image>();
+        background.color = new Color(0.064f, 0.035f, 0.098f, 0.98f);
+        background.raycastTarget = false;
+        catchVideoStatus = CreateGraphText(rect, "", 12f, 8f, 426f, 24f, 16f);
+
+        var viewport = new GameObject("Video Surface", typeof(RectTransform), typeof(RawImage), typeof(AspectRatioFitter));
+        catchVideoImage = viewport.GetComponent<RawImage>();
+        catchVideoImage.raycastTarget = false;
+        catchVideoImage.enabled = false;
+        var frame = new GameObject("Video Frame", typeof(RectTransform));
+        frame.transform.SetParent(rect, false);
+        var frameRect = (RectTransform)frame.transform;
+        frameRect.anchorMin = Vector2.zero;
+        frameRect.anchorMax = Vector2.one;
+        frameRect.offsetMin = new Vector2(10f, 10f);
+        frameRect.offsetMax = new Vector2(-10f, -34f);
+        viewport.transform.SetParent(frameRect, false);
+        catchVideoImage.rectTransform.anchoredPosition = Vector2.zero;
+        var aspect = viewport.GetComponent<AspectRatioFitter>();
+        aspect.aspectRatio = 16f / 9f;
+        aspect.aspectMode = AspectRatioFitter.AspectMode.FitInParent;
+
+        catchVideoPlayer = panel.GetComponent<VideoPlayer>();
+        catchVideoPlayer.playOnAwake = false;
+        catchVideoPlayer.source = VideoSource.Url;
+        catchVideoPlayer.renderMode = VideoRenderMode.APIOnly;
+        catchVideoPlayer.audioOutputMode = VideoAudioOutputMode.None;
+        catchVideoPlayer.timeReference = VideoTimeReference.ExternalTime;
+        catchVideoPlayer.skipOnDrop = true;
+        catchVideoPlayer.errorReceived += (_, message) =>
+        {
+            catchVideoImage.enabled = false;
+            catchVideoStatus.text = $"Video unavailable for catch {catchId}";
+            Debug.LogWarning(message, this);
+        };
+    }
+
+    private void LoadCatchVideo()
+    {
+        catchVideoPlayer.Stop();
+        catchVideoImage.texture = null;
+        catchVideoImage.enabled = false;
+        pausedVideoTime = double.NaN;
+        catchVideoPlayer.externalReferenceTime = 0;
+
+        string folder = Application.isEditor ? Application.dataPath : Application.streamingAssetsPath;
+        string file = System.IO.Path.Combine(folder, "Videos Catches", $"catch_{catchId:00}_iphone15.mp4");
+        hasCatchVideo = System.IO.File.Exists(file);
+        if (!hasCatchVideo)
+        {
+            catchVideoStatus.text = $"Catch {catchId} · No video";
+            return;
+        }
+
+        catchVideoStatus.text = $"Catch {catchId} · iPhone 15 · Loading";
+        catchVideoPlayer.url = new System.Uri(file).AbsoluteUri;
+        catchVideoPlayer.Prepare();
+    }
+
+    private void UpdateCatchVideo()
+    {
+        if (!catchVideoPlayer.isPrepared || timeline.Length == 0)
+            return;
+
+        double seconds = elapsedMs / 1000.0 + catchVideoOffsetSeconds;
+        double frameDuration = 1.0 / System.Math.Max(1.0, catchVideoPlayer.frameRate);
+        double lastFrameTime = System.Math.Max(0, catchVideoPlayer.length - frameDuration);
+        double targetTime = System.Math.Clamp(seconds, 0, lastFrameTime);
+        catchVideoPlayer.externalReferenceTime = targetTime;
+
+        // Start the decoder even if the tracking timeline is paused on the first sample.
+        if (!catchVideoImage.enabled)
+        {
+            if (!catchVideoPlayer.isPlaying)
+                catchVideoPlayer.Play();
+
+            var texture = catchVideoPlayer.texture;
+            if (texture == null || catchVideoPlayer.frame < 0)
+                return;
+
+            catchVideoImage.texture = texture;
+            var fit = catchVideoImage.GetComponent<AspectRatioFitter>();
+            fit.aspectRatio = (float)texture.width / texture.height;
+            catchVideoImage.enabled = true;
+        }
+
+        if (isPlaying && seconds >= 0 && seconds < lastFrameTime)
+        {
+            pausedVideoTime = double.NaN;
+            if (!catchVideoPlayer.isPlaying)
+                catchVideoPlayer.Play();
+        }
+        else
+        {
+            if (catchVideoPlayer.isPlaying)
+                catchVideoPlayer.Pause();
+
+            if (catchVideoPlayer.canSetTime && pausedVideoTime != targetTime)
+            {
+                pausedVideoTime = targetTime;
+                catchVideoPlayer.time = targetTime;
+            }
+        }
+
+        long displayed = catchVideoPlayer.frame;
+        string frameLabel = displayed >= 0 ? (displayed + 1).ToString(CultureInfo.InvariantCulture) : "—";
+        catchVideoStatus.text = $"Step {visibleCount}/{timeline.Length} · Video frame {frameLabel}";
+    }
+
     private void CreateAccelerationGraph(Transform canvas)
     {
         var panel = new GameObject("Acceleration Timeline", typeof(RectTransform), typeof(Image));
@@ -557,29 +684,48 @@ public class CatchPath : MonoBehaviour
         var rect = (RectTransform)panel.transform;
         rect.anchorMin = rect.anchorMax = rect.pivot = new Vector2(1f, 0f);
         rect.anchoredPosition = new Vector2(-20f, 20f);
-        rect.sizeDelta = new Vector2(430f, 270f);
+        rect.sizeDelta = new Vector2(430f, 294f);
         var background = panel.GetComponent<Image>();
-        background.color = new Color(0.08f, 0.11f, 0.15f, 0.96f);
+        background.color = new Color(0.064f, 0.035f, 0.098f, 0.98f);
         background.raycastTarget = false;
 
         CreateGraphText(rect, "Acceleration and magnitude", 12f, 10f, 260f, 20f, 16f);
         accelerationGraphStatus = CreateGraphText(rect, "", 273f, 10f, 145f, 20f, 14f);
         accelerationGraphStatus.alignment = TextAlignmentOptions.TopRight;
         CreateGraphText(rect,
-            "<color=#FFC857>Magnitude</color>   <color=#FF747D>AX</color>   <color=#72E0AC>AY</color>   <color=#72B7FF>AZ</color>   <color=#F787CE>Release</color>",
+            "<color=#E8CCFF>Magnitude</color>   <color=#F58AD5>AX</color>   <color=#AA83FF>AY</color>   <color=#8F9EFF>AZ</color>   <color=#FF55C8>Release</color>",
             12f, 35f, 405f, 20f, 14f);
         accelerationGraphScale = CreateGraphText(rect, "", 12f, 246f, 170f, 18f, 12f);
         accelerationGraphDuration = CreateGraphText(rect, "", 204f, 246f, 214f, 18f, 12f);
         accelerationGraphDuration.alignment = TextAlignmentOptions.TopRight;
+        accelerationGraphYReading = CreateGraphText(rect, "", 12f, 266f, 406f, 20f, 14f);
 
-        var plot = new GameObject("Recorded Samples", typeof(RectTransform), typeof(RawImage));
+        var plot = new GameObject("Recorded Samples", typeof(RectTransform), typeof(RawImage), typeof(EventTrigger));
         plot.transform.SetParent(rect, false);
         accelerationGraphPlot = plot.GetComponent<RawImage>();
-        accelerationGraphPlot.raycastTarget = false;
+        var trigger = plot.GetComponent<EventTrigger>();
+        var beginScrub = new EventTrigger.Entry { eventID = EventTriggerType.PointerDown };
+        beginScrub.callback.AddListener(data =>
+        {
+            var pointer = (PointerEventData)data;
+            if (pointer.button != PointerEventData.InputButton.Left)
+                return;
+
+            pointer.useDragThreshold = false;
+            ScrubGraph(pointer);
+        });
+        trigger.triggers.Add(beginScrub);
+
+        var scrub = new EventTrigger.Entry { eventID = EventTriggerType.Drag };
+        scrub.callback.AddListener(data => ScrubGraph((PointerEventData)data));
+        trigger.triggers.Add(scrub);
+        var endScrub = new EventTrigger.Entry { eventID = EventTriggerType.EndDrag };
+        endScrub.callback.AddListener(data => ScrubGraph((PointerEventData)data));
+        trigger.triggers.Add(endScrub);
         var plotRect = accelerationGraphPlot.rectTransform;
         plotRect.anchorMin = Vector2.zero;
         plotRect.anchorMax = Vector2.one;
-        plotRect.offsetMin = new Vector2(12f, 28f);
+        plotRect.offsetMin = new Vector2(12f, 52f);
         plotRect.offsetMax = new Vector2(-12f, -58f);
 
         accelerationGraphTexture = new Texture2D(GraphWidth, GraphHeight, TextureFormat.RGBA32, false)
@@ -589,8 +735,10 @@ public class CatchPath : MonoBehaviour
             wrapMode = TextureWrapMode.Clamp
         };
         accelerationGraphPlot.texture = accelerationGraphTexture;
-        accelerationGraphRelease = CreateGraphMarker(plotRect, "Release", new Color(0.97f, 0.53f, 0.81f));
+        accelerationGraphRelease = CreateGraphMarker(plotRect, "Release", new Color(1f, 0.33f, 0.78f));
+        accelerationGraphSelection = CreateGraphMarker(plotRect, "Selected Sample", new Color(0.4f, 0.86f, 1f));
         accelerationGraphCursor = CreateGraphMarker(plotRect, "Playback Cursor", Color.white);
+        SetUpGraphZoom();
     }
 
     private TMP_Text CreateGraphText(Transform panel, string caption, float left, float top, float width,
@@ -625,83 +773,6 @@ public class CatchPath : MonoBehaviour
         return rect;
     }
 
-    private void DrawAccelerationGraph()
-    {
-        lastGraphSample = lastGraphRelease = -2;
-        displayedImpactSample = -2;
-        bool hasData = accelerationBySample != null && accelerationBySample.Length > 0;
-        accelerationGraphPlot.enabled = hasData;
-        accelerationGraphScale.text = string.Empty;
-        accelerationGraphDuration.text = string.Empty;
-        if (!hasData)
-            return;
-
-        float range = 0.1f;
-        foreach (var sample in accelerationBySample)
-        {
-            range = Mathf.Max(range, Mathf.Abs(sample.Direction.x), Mathf.Abs(sample.Direction.y),
-                Mathf.Abs(sample.Direction.z), sample.Magnitude);
-        }
-
-        var pixels = new Color32[GraphWidth * GraphHeight];
-        Color32 surface = new Color32(19, 27, 38, 255);
-        Color32 grid = new Color32(43, 55, 71, 255);
-        for (int y = 0; y < GraphHeight; y++)
-        {
-            for (int x = 0; x < GraphWidth; x++)
-            {
-                bool isGrid = y == GraphHeight / 4 || y == GraphHeight / 2 || y == GraphHeight * 3 / 4 ||
-                    x % (GraphWidth / 4) == 0;
-                pixels[y * GraphWidth + x] = isGrid ? grid : surface;
-            }
-        }
-
-        Color32[] colors =
-        {
-            new Color32(255, 116, 125, 255), new Color32(114, 224, 172, 255),
-            new Color32(114, 183, 255, 255), new Color32(255, 200, 87, 255)
-        };
-        for (int channel = 0; channel < colors.Length; channel++)
-        {
-            int previousX = 0;
-            int previousY = GraphY(0, channel, range);
-            pixels[previousY * GraphWidth] = colors[channel];
-            for (int i = 1; i < accelerationBySample.Length; i++)
-            {
-                int x = Mathf.RoundToInt(GraphTimeFraction(i) * (GraphWidth - 1));
-                int y = GraphY(i, channel, range);
-                DrawGraphSegment(pixels, previousX, previousY, x, y, colors[channel]);
-                previousX = x;
-                previousY = y;
-            }
-        }
-
-        accelerationGraphTexture.SetPixels32(pixels);
-        accelerationGraphTexture.Apply();
-        double duration = (timeline[timeline.Length - 1].Time - timeline[0].Time) / 1000.0;
-        accelerationGraphScale.text = System.FormattableString.Invariant($"Scale ±{range:0.00} sensor units");
-        accelerationGraphDuration.text = System.FormattableString.Invariant($"0 to {duration:0.000} s recorded");
-    }
-
-    private int GraphY(int index, int channel, float range)
-    {
-        var sample = accelerationBySample[index];
-        float value = channel == 3 ? sample.Magnitude : sample.Direction[channel];
-        return Mathf.RoundToInt((0.5f + 0.5f * Mathf.Clamp(value / range, -1f, 1f)) * (GraphHeight - 1));
-    }
-
-    private void DrawGraphSegment(Color32[] pixels, int x0, int y0, int x1, int y1, Color32 color)
-    {
-        int steps = Mathf.Max(Mathf.Abs(x1 - x0), Mathf.Abs(y1 - y0));
-        for (int i = 0; i <= steps; i++)
-        {
-            float t = steps > 0 ? (float)i / steps : 0f;
-            int x = Mathf.RoundToInt(Mathf.Lerp(x0, x1, t));
-            int y = Mathf.RoundToInt(Mathf.Lerp(y0, y1, t));
-            pixels[y * GraphWidth + x] = color;
-        }
-    }
-
     private float GraphTimeFraction(int index)
     {
         double first = timeline[0].Time;
@@ -709,51 +780,19 @@ public class CatchPath : MonoBehaviour
         return duration > 0 ? Mathf.Clamp01((float)((timeline[index].Time - first) / duration)) : 0f;
     }
 
-    private void UpdateAccelerationGraphMarkers()
-    {
-        bool hasData = accelerationGraphPlot.enabled;
-        int sample = hasData ? visibleCount - 1 : -1;
-        int release = hasData ? releaseSampleIndex : -1;
-        if (sample != lastGraphSample)
-        {
-            SetGraphMarker(accelerationGraphCursor, sample);
-            accelerationGraphStatus.text = !hasData ? "No aligned data" : sample < 0 ? "Ready" :
-                System.FormattableString.Invariant($"At {(timeline[sample].Time - timeline[0].Time) / 1000.0:0.000} s");
-            lastGraphSample = sample;
-        }
-
-        if (release != lastGraphRelease)
-        {
-            SetGraphMarker(accelerationGraphRelease, release);
-            lastGraphRelease = release;
-        }
-    }
-
-    private void SetGraphMarker(RectTransform marker, int index)
-    {
-        marker.gameObject.SetActive(index >= 0);
-        if (index < 0)
-            return;
-
-        float x = GraphTimeFraction(index);
-        marker.anchorMin = new Vector2(x, 0f);
-        marker.anchorMax = new Vector2(x, 1f);
-        marker.anchoredPosition = Vector2.zero;
-    }
-
     private void CreateBallMarker()
     {
         var shader = Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard");
-        ballMarkerMaterial = new Material(shader) { color = Color.white };
-        releaseMarkerMaterial = new Material(shader) { color = Color.red };
+        ballMarkerMaterial = new Material(shader) { color = new Color(0.90f, 0.82f, 1f) };
+        releaseMarkerMaterial = new Material(shader) { color = new Color(1f, 0.22f, 0.71f) };
         averagePointMaterial = new Material(shader) { color = new Color(0.8f, 0.45f, 1f) };
 
         ballMarker = CreateSphere("Ball", ballMarkerMaterial).GetComponent<MeshRenderer>();
         releaseMarker = CreateSphere("Estimated Release Marker", releaseMarkerMaterial)
             .GetComponent<MeshRenderer>();
-        bounceMarker = CreateSphere("Magnitude Bounce Marker", releaseMarkerMaterial)
+        spikeMarker = CreateSphere("Magnitude Spike Marker", releaseMarkerMaterial)
             .GetComponent<MeshRenderer>();
-        bounceMarker.enabled = false;
+        spikeMarker.enabled = false;
         ballMarker.enabled = false;
         releaseMarker.enabled = false;
     }
@@ -787,20 +826,6 @@ public class CatchPath : MonoBehaviour
         var bounds = new Bounds(first, Vector3.zero);
         for (int i = 1; i < timeline.Length; i++)
             bounds.Encapsulate(transform.TransformPoint(timeline[i].Value * drawnScale));
-
-        if (showPredictedPath)
-        {
-            foreach (Vector3 predicted in predictedPositions)
-                bounds.Encapsulate(transform.TransformPoint(predicted * drawnScale));
-
-            if (renderedPredictionBounce >= 0)
-            {
-                if (incomingBounceDirection != Vector3.zero)
-                    bounds.Encapsulate(transform.TransformPoint(GetBounceArrowStart(incomingBounceDirection) * drawnScale));
-                if (averageBounceDirection != Vector3.zero)
-                    bounds.Encapsulate(transform.TransformPoint(GetBounceArrowStart(averageBounceDirection) * drawnScale));
-            }
-        }
 
         float radius = Mathf.Max(bounds.extents.magnitude, ballDiameter);
         float halfVertical = camera.fieldOfView * Mathf.Deg2Rad * 0.5f;
@@ -921,7 +946,7 @@ public class CatchPath : MonoBehaviour
         {
             RefreshAcceleration();
             DrawAccelerationGraph();
-            RefreshContactClassification();
+            RefreshPostReleaseMagnitudePeaks();
         }
 
         if (displayedMinimumDistance != minimumDirectionSwitchDistance)
@@ -934,7 +959,6 @@ public class CatchPath : MonoBehaviour
         if (drawnScale != pathScale)
         {
             drawnScale = pathScale;
-            UpdatePredictionLinePositions();
             FrameCatchIn3D();
             UpdatePositionLine(0);
             foreach (var point in averagePoints)
@@ -963,9 +987,9 @@ public class CatchPath : MonoBehaviour
 
             if (visibleCount == 0)
             {
-                playbackStepMs = stepTime * 1000.0;
+                playbackStepMs = hasCatchVideo ? 0 : stepTime * 1000.0;
                 releaseSampleIndex = FindReleaseSample();
-                RefreshContactClassification();
+                RefreshPostReleaseMagnitudePeaks();
             }
 
             playbackStartedAt = Time.unscaledTimeAsDouble - elapsedMs / 1000.0;
@@ -982,54 +1006,76 @@ public class CatchPath : MonoBehaviour
     {
         elapsedMs = (Time.unscaledTimeAsDouble - playbackStartedAt) * 1000.0;
         int nextCount = visibleCount;
-        int end = autoPauseAtContact && bounceSampleIndex >= visibleCount
-            ? bounceSampleIndex + 1 : timeline.Length;
+        int end = autoPauseAtSpike && spikeSampleIndex >= visibleCount
+            ? spikeSampleIndex + 1 : timeline.Length;
         while (nextCount < end && PlaybackSampleTimeMs(nextCount) <= elapsedMs)
             nextCount++;
 
-        if (nextCount != visibleCount)
-        {
-            int previousCount = visibleCount;
-            visibleCount = nextCount;
-            UpdatePositionLine(previousCount);
-            if (releaseSampleIndex >= previousCount && releaseSampleIndex < nextCount)
-            {
-                releaseMarker.enabled = true;
-                AddPlaybackEvent(releaseSampleIndex, "Estimated release");
-                ShowReleaseDiagnostics(releaseSampleIndex);
-            }
-
-            if (bounceSampleIndex >= previousCount && bounceSampleIndex < nextCount)
-            {
-                string contact = catchContactSampleIndex == bounceSampleIndex ? "Caught" :
-                    reboundSampleIndex == bounceSampleIndex ? "Bounce" : "Contact";
-                AddPlaybackEvent(bounceSampleIndex, contact);
-                if (autoPauseAtContact)
-                {
-                    elapsedMs = PlaybackSampleTimeMs(bounceSampleIndex);
-                    isPlaying = false;
-                }
-            }
-
-            if (reboundSampleIndex != bounceSampleIndex &&
-                reboundSampleIndex >= previousCount && reboundSampleIndex < nextCount)
-                AddPlaybackEvent(reboundSampleIndex, "Bounce");
-
-            if (catchContactSampleIndex != bounceSampleIndex &&
-                catchContactSampleIndex >= previousCount && catchContactSampleIndex < nextCount)
-                AddPlaybackEvent(catchContactSampleIndex, reboundSampleIndex >= 0 ? "Bounced then caught" : "Caught");
-
-            for (int index = previousCount; index < nextCount; index++)
-            {
-                RecordXVelocity(index);
-                if (releaseSampleIndex >= 0 && index >= releaseSampleIndex && index <= lowestYSampleIndex &&
-                    (index - releaseSampleIndex + 1) % SamplesPerAveragePoint == 0)
-                    AddAveragePoint(index);
-            }
-        }
+        ApplyPlaybackSamples(nextCount);
 
         if (visibleCount == timeline.Length)
+        {
+            elapsedMs = PlaybackSampleTimeMs(timeline.Length - 1);
             isPlaying = false;
+        }
+        else if (autoPauseAtSpike && nextCount == end && end == spikeSampleIndex + 1)
+        {
+            elapsedMs = PlaybackSampleTimeMs(spikeSampleIndex);
+            isPlaying = false;
+        }
+    }
+
+    private void SeekPlayback(int index)
+    {
+        isPlaying = false;
+        if (index + 1 < visibleCount)
+        {
+            visibleCount = 0;
+            ClearPlaybackEvents();
+            ResetXVelocity();
+        }
+
+        if (visibleCount == 0)
+        {
+            playbackStepMs = hasCatchVideo ? 0 : stepTime * 1000.0;
+            releaseSampleIndex = FindReleaseSample();
+            RefreshPostReleaseMagnitudePeaks();
+        }
+
+        elapsedMs = PlaybackSampleTimeMs(index);
+        lastVelocityEventElapsedMs = elapsedMs;
+        averageVelocitySign = 0f;
+        establishedVelocitySign = 0;
+        ApplyPlaybackSamples(index + 1);
+        ballMarker.transform.localPosition = timeline[index].Value * drawnScale;
+        UpdateVisualization();
+    }
+
+    private void ApplyPlaybackSamples(int nextCount)
+    {
+        if (nextCount == visibleCount)
+            return;
+
+        int previousCount = visibleCount;
+        visibleCount = nextCount;
+        UpdatePositionLine(previousCount);
+        if (releaseSampleIndex >= previousCount && releaseSampleIndex < nextCount)
+        {
+            releaseMarker.enabled = true;
+            AddPlaybackEvent(releaseSampleIndex, "Estimated release");
+            ShowReleaseDiagnostics(releaseSampleIndex);
+        }
+
+        for (int index = previousCount; index < nextCount; index++)
+        {
+            if (spikeSamples.Contains(index))
+                AddPlaybackEvent(index, System.FormattableString.Invariant($"Magnitude spike · Y {timeline[index].Value.y:0.00000} m"));
+
+            RecordXVelocity(index);
+            if (releaseSampleIndex >= 0 && index >= releaseSampleIndex && index <= lowestYSampleIndex &&
+                (index - releaseSampleIndex + 1) % SamplesPerAveragePoint == 0)
+                AddAveragePoint(index);
+        }
     }
 
     private double PlaybackSampleTimeMs(int index)
@@ -1096,81 +1142,7 @@ public class CatchPath : MonoBehaviour
             positionLine.SetPosition(i, timeline[i].Value * drawnScale);
     }
 
-    private void RefreshContactClassification()
-    {
-        bounceSampleIndex = FindBounceMagnitudePeak();
-        catchContactSampleIndex = -1;
-        reboundSampleIndex = -1;
-        ClearPrediction();
-        if (bounceSampleIndex < 0)
-            return;
-
-        if (LooksLikeCatch(bounceSampleIndex))
-        {
-            catchContactSampleIndex = bounceSampleIndex;
-            return;
-        }
-
-        if (LooksLikeRebound(bounceSampleIndex))
-            reboundSampleIndex = bounceSampleIndex;
-
-        double nextContactTime = timeline[bounceSampleIndex].Time + 100.0;
-        for (int i = bounceSampleIndex + 1; i + 1 < timeline.Length; i++)
-        {
-            if (timeline[i].Time < nextContactTime || !IsContactMagnitudePeak(i))
-                continue;
-
-            if (LooksLikeCatch(i))
-            {
-                catchContactSampleIndex = i;
-                return;
-            }
-
-            if (reboundSampleIndex < 0 && LooksLikeRebound(i))
-            {
-                reboundSampleIndex = i;
-                nextContactTime = timeline[i].Time + 100.0;
-            }
-        }
-    }
-
-    private bool LooksLikeRebound(int sample)
-    {
-        if (!TryFitContactVelocities(sample, 5, out var before5, out var after5) ||
-            !TryFitContactVelocities(sample, 10, out var before10, out var after10))
-            return false;
-
-        const float minimumVerticalSpeed = 0.5f;
-        bool shortReversal = before5.y < -minimumVerticalSpeed && after5.y > minimumVerticalSpeed;
-        bool longReversal = before10.y < -minimumVerticalSpeed && after10.y > minimumVerticalSpeed;
-        return (shortReversal && after10.y >= -minimumVerticalSpeed ||
-                longReversal && after5.y >= -minimumVerticalSpeed) &&
-            after10.magnitude > before10.magnitude * catchSpeedRetention;
-    }
-
-    private bool LooksLikeCatch(int sample)
-    {
-        return HasMajorSpeedDrop(sample, 5) && HasMajorSpeedDrop(sample, 10);
-    }
-
-    private bool HasMajorSpeedDrop(int sample, int count)
-    {
-        if (!TryFitContactVelocities(sample, count, out var before, out var after))
-            return false;
-
-        const float minimumIncomingSpeed = 2f;
-        float incomingSpeed = before.magnitude;
-        return incomingSpeed >= minimumIncomingSpeed && after.magnitude <= incomingSpeed * catchSpeedRetention;
-    }
-
-    private bool TryFitContactVelocities(int sample, int count, out Vector3 incoming, out Vector3 outgoing)
-    {
-        bool hasIncoming = TryFitImpactVelocity(Mathf.Max(0, sample - count), sample - 1, out incoming);
-        bool hasOutgoing = TryFitImpactVelocity(sample + 1, Mathf.Min(timeline.Length - 1, sample + count), out outgoing);
-        return hasIncoming && hasOutgoing;
-    }
-
-    private bool IsContactMagnitudePeak(int index)
+    private bool IsMagnitudePeak(int index)
     {
         const int baselineSamples = 5;
         if (index < baselineSamples)
@@ -1185,18 +1157,20 @@ public class CatchPath : MonoBehaviour
         for (int i = index - baselineSamples; i < index; i++)
             baseline += accelerationBySample[i].Magnitude;
 
-        return magnitude - baseline / baselineSamples >= bounceMinimumMagnitudeRise;
+        return magnitude - baseline / baselineSamples >= spikeMinimumMagnitudeRise;
     }
 
-    private int FindBounceMagnitudePeak()
+    private void RefreshPostReleaseMagnitudePeaks()
     {
+        spikeSamples.Clear();
+        spikeSampleIndex = -1;
         if (releaseSampleIndex < 0 || accelerationBySample == null)
-            return -1;
+            return;
 
         const int baselineSamples = 5;
         int releasePulse = releaseAccelerationSampleIndex;
         int skipThrough = Mathf.Max(releaseSampleIndex, releasePulse);
-        double earliestBounce = timeline[skipThrough].Time + bounceReleaseIgnoreMs;
+        double earliestSpike = timeline[skipThrough].Time + spikeReleaseIgnoreMs;
 
         float settledLevel = 0f;
         bool releaseSettled = releasePulse < 0;
@@ -1218,11 +1192,13 @@ public class CatchPath : MonoBehaviour
                 continue;
             }
 
-            if (timeline[i].Time >= earliestBounce && IsContactMagnitudePeak(i))
-                return i;
-        }
+            if (timeline[i].Time < earliestSpike || !IsMagnitudePeak(i))
+                continue;
 
-        return -1;
+            spikeSamples.Add(i);
+            if (spikeSampleIndex < 0)
+                spikeSampleIndex = i;
+        }
     }
 
     private int FindReleaseSample()
@@ -1384,8 +1360,8 @@ public class CatchPath : MonoBehaviour
         releaseDirectionLine = lineObject.GetComponent<LineRenderer>();
         releaseDirectionLine.useWorldSpace = true;
         releaseDirectionLine.sharedMaterial = positionLine.sharedMaterial;
-        releaseDirectionLine.startColor = Color.yellow;
-        releaseDirectionLine.endColor = Color.yellow;
+        releaseDirectionLine.startColor = new Color(0.97f, 0.68f, 1f);
+        releaseDirectionLine.endColor = new Color(0.97f, 0.68f, 1f);
         releaseDirectionLine.widthMultiplier = releaseDirectionLineWidth;
         releaseDirectionLine.sortingLayerID = releaseMarker.sortingLayerID;
         releaseDirectionLine.sortingOrder = releaseMarker.sortingOrder + 2;
@@ -1430,14 +1406,13 @@ public class CatchPath : MonoBehaviour
     {
         UpdateSmoothedXVelocity();
         UpdateBallMarker();
+        UpdateCatchVideo();
         UpdateAccelerationGraphMarkers();
-        UpdateTurnMarker(bounceMarker, bounceSampleIndex);
+        UpdateTurnMarker(spikeMarker, spikeSampleIndex);
         UpdateImpactMagnitudeText();
-        UpdateContactOutcome();
-        UpdatePredictionTrail();
         UpdateBallMagnitudeText();
-        if (contactPauseToggle.isOn != autoPauseAtContact)
-            contactPauseToggle.SetIsOnWithoutNotify(autoPauseAtContact);
+        if (spikePauseToggle.isOn != autoPauseAtSpike)
+            spikePauseToggle.SetIsOnWithoutNotify(autoPauseAtSpike);
 
         if (autoPauseToggle.isOn != autoPauseOnDirectionSwitch)
             autoPauseToggle.SetIsOnWithoutNotify(autoPauseOnDirectionSwitch);
@@ -1486,8 +1461,8 @@ public class CatchPath : MonoBehaviour
     private void UpdateImpactMagnitudeText()
     {
         const string heading = "Magnitude before spike (sensor units)";
-        int sample = accelerationBySample != null && bounceSampleIndex >= 0 && bounceSampleIndex < visibleCount
-            ? bounceSampleIndex
+        int sample = accelerationBySample != null && spikeSampleIndex >= 0 && spikeSampleIndex < visibleCount
+            ? spikeSampleIndex
             : -1;
         if (sample == displayedImpactSample)
             return;
@@ -1516,6 +1491,8 @@ public class CatchPath : MonoBehaviour
                 text.Append("</b>");
         }
 
+        text.Append(System.FormattableString.Invariant($"\n<b>Y at spike:</b> {timeline[sample].Value.y:0.00000} m"));
+
         text.Append("\n<b>5-point velocity fits</b>\nIncoming: ")
             .Append(FormatImpactSpeed(firstBefore, sample - 1));
         text.Append("\nOutgoing: ")
@@ -1526,199 +1503,6 @@ public class CatchPath : MonoBehaviour
         text.Append("\nOutgoing: ")
             .Append(FormatImpactSpeed(sample + 1, Mathf.Min(timeline.Length - 1, sample + 10)));
         impactMagnitudeText.text = text.ToString();
-    }
-
-    private void UpdatePredictionTrail()
-    {
-        int bounce = reboundSampleIndex >= 0 && reboundSampleIndex < visibleCount
-            ? reboundSampleIndex : -1;
-        Vector3 direction = GetAverageBounceDirection(bounce);
-        if (bounce != renderedPredictionBounce || direction != averageBounceDirection)
-        {
-            renderedPredictionBounce = bounce;
-            averageBounceDirection = direction;
-            predictedPositions = bounce >= 0 ? PredictBouncePath(bounce) : System.Array.Empty<Vector3>();
-            if (bounce >= 0 && predictionLine == null)
-            {
-                predictionLine = CreateBounceDebugLine("Predicted Bounce Path", new Color(0.20f, 0.93f, 1f));
-                incomingBounceLine = CreateBounceDebugLine("Incoming Bounce Vector", new Color(1f, 0.55f, 0.12f));
-                averageBounceLine = CreateBounceDebugLine("Average Points Bounce Vector", new Color(0.86f, 0.48f, 1f));
-            }
-
-            UpdatePredictionLinePositions();
-            FrameCatchIn3D();
-        }
-
-        if (predictionLine != null)
-        {
-            bool arrowsVisible = showPredictedPath && bounce >= 0;
-            bool showOrange = arrowsVisible && incomingBounceDirection != Vector3.zero;
-            bool showPurple = arrowsVisible && averageBounceDirection != Vector3.zero;
-            bool showArc = arrowsVisible && predictedPositions.Length > 1;
-            if (predictionLine.enabled != showArc || incomingBounceLine.enabled != showOrange ||
-                averageBounceLine.enabled != showPurple)
-            {
-                predictionLine.enabled = showArc;
-                incomingBounceLine.enabled = showOrange;
-                averageBounceLine.enabled = showPurple;
-                FrameCatchIn3D();
-            }
-        }
-    }
-
-    private Vector3[] PredictBouncePath(int bounce)
-    {
-        incomingBounceDirection = Vector3.zero;
-        int last = bounce - 1;
-        int first = Mathf.Max(0, bounce - 5);
-        if (!TryFitImpactVelocity(first, last, out Vector3 incoming) || incoming.y >= 0f)
-        {
-            first = Mathf.Max(0, bounce - 10);
-            if (!TryFitImpactVelocity(first, last, out incoming) || incoming.y >= 0f)
-                return System.Array.Empty<Vector3>();
-        }
-
-        incomingBounceDirection = incoming.normalized;
-        if (averageBounceDirection == Vector3.zero || averageBounceDirection.y >= 0f)
-            return System.Array.Empty<Vector3>();
-
-        Vector3 reflected = Vector3.Reflect(averageBounceDirection * incoming.magnitude, Vector3.up);
-        const float gravity = 9.81f;
-        Vector3 origin = timeline[bounce].Value;
-        float landingHeight = Mathf.Min(predictionGroundY, origin.y);
-        float height = origin.y - landingHeight;
-        float duration = (reflected.y + Mathf.Sqrt(reflected.y * reflected.y + 2f * gravity * height)) / gravity;
-
-        const int segments = 40;
-        var points = new Vector3[segments + 1];
-        points[0] = origin;
-        for (int i = 1; i <= segments; i++)
-        {
-            float seconds = duration * i / segments;
-            Vector3 position = origin + reflected * seconds;
-            position.y = i == segments ? landingHeight : position.y - 0.5f * gravity * seconds * seconds;
-            points[i] = position;
-        }
-
-        return points;
-    }
-
-    private Vector3 GetAverageBounceDirection(int bounce)
-    {
-        if (bounce < 0)
-            return Vector3.zero;
-
-        Vector3 latest = Vector3.zero;
-        Vector3 earliest = Vector3.zero;
-        int count = 0;
-        for (int i = averagePoints.Count - 1; i >= 0 && count < 3; i--)
-        {
-            var point = averagePoints[i];
-            if (point.SampleIndex >= bounce)
-                continue;
-
-            if (count == 0)
-                latest = point.Position;
-
-            earliest = point.Position;
-            count++;
-        }
-
-        return count >= 2 ? (latest - earliest).normalized : Vector3.zero;
-    }
-
-    private Vector3 GetBounceArrowStart(Vector3 direction)
-    {
-        return timeline[renderedPredictionBounce].Value - direction * incomingBounceLineLength;
-    }
-
-    private LineRenderer CreateBounceDebugLine(string name, Color color)
-    {
-        var lineObject = new GameObject(name, typeof(LineRenderer));
-        lineObject.transform.SetParent(transform, false);
-        var line = lineObject.GetComponent<LineRenderer>();
-        line.useWorldSpace = false;
-        line.sharedMaterial = positionLine.sharedMaterial;
-        line.startColor = line.endColor = color;
-        line.widthMultiplier = Mathf.Max(0.04f, lineWidth * 0.40f);
-        line.sortingLayerID = positionLine.sortingLayerID;
-        line.sortingOrder = positionLine.sortingOrder + 1;
-        return line;
-    }
-
-    private void UpdatePredictionLinePositions()
-    {
-        if (predictionLine == null)
-            return;
-
-        predictionLine.positionCount = predictedPositions.Length;
-        for (int i = 0; i < predictedPositions.Length; i++)
-            predictionLine.SetPosition(i, predictedPositions[i] * drawnScale);
-        bool hasPath = predictedPositions.Length > 1;
-        predictionLine.enabled = showPredictedPath && hasPath;
-        bool hasBounce = renderedPredictionBounce >= 0;
-        SetBounceArrow(incomingBounceLine, hasBounce ? incomingBounceDirection : Vector3.zero);
-        SetBounceArrow(averageBounceLine, hasBounce ? averageBounceDirection : Vector3.zero);
-    }
-
-    private void SetBounceArrow(LineRenderer line, Vector3 direction)
-    {
-        bool hasDirection = direction != Vector3.zero;
-        line.enabled = showPredictedPath && hasDirection;
-        line.positionCount = hasDirection ? 5 : 0;
-        if (!hasDirection)
-            return;
-
-        Vector3 tip = timeline[renderedPredictionBounce].Value;
-        Vector3 viewForward = ballMagnitudeCamera != null
-            ? transform.InverseTransformDirection(ballMagnitudeCamera.transform.forward)
-            : Vector3.forward;
-        Vector3 side = Vector3.Cross(direction, viewForward);
-        if (side.sqrMagnitude < 0.0001f)
-            side = Vector3.Cross(direction, Vector3.right);
-        if (side.sqrMagnitude < 0.0001f)
-            side = Vector3.Cross(direction, Vector3.up);
-
-        float headLength = incomingBounceLineLength * 0.28f;
-        Vector3 headBase = tip - direction * headLength;
-        Vector3 wing = side.normalized * (headLength * 0.55f);
-        line.SetPosition(0, GetBounceArrowStart(direction) * drawnScale);
-        line.SetPosition(1, tip * drawnScale);
-        line.SetPosition(2, (headBase + wing) * drawnScale);
-        line.SetPosition(3, tip * drawnScale);
-        line.SetPosition(4, (headBase - wing) * drawnScale);
-    }
-
-    private void ClearPrediction()
-    {
-        renderedPredictionBounce = -1;
-        incomingBounceDirection = Vector3.zero;
-        averageBounceDirection = Vector3.zero;
-        predictedPositions = System.Array.Empty<Vector3>();
-        if (predictionLine != null)
-        {
-            predictionLine.positionCount = 0;
-            predictionLine.enabled = false;
-            incomingBounceLine.positionCount = 0;
-            incomingBounceLine.enabled = false;
-            averageBounceLine.positionCount = 0;
-            averageBounceLine.enabled = false;
-        }
-    }
-
-    private void UpdateContactOutcome()
-    {
-        if (catchContactSampleIndex >= 0 && catchContactSampleIndex < visibleCount)
-        {
-            contactOutcomeText.text = reboundSampleIndex >= 0 ? "Bounced then caught" :
-                catchContactSampleIndex == bounceSampleIndex ? "Caught" : "Caught (earlier contact uncertain)";
-        }
-        else if (reboundSampleIndex >= 0 && reboundSampleIndex < visibleCount)
-            contactOutcomeText.text = "Bounce detected";
-        else if (bounceSampleIndex >= 0 && bounceSampleIndex < visibleCount)
-            contactOutcomeText.text = visibleCount < timeline.Length ? "Contact uncertain — checking later spikes" : "Contact uncertain";
-        else
-            contactOutcomeText.text = string.Empty;
     }
 
     private string FormatImpactSpeed(int first, int last)
@@ -1787,7 +1571,7 @@ public class CatchPath : MonoBehaviour
             new Vector3(1f, 0f, 0f),
             new Vector3(0.7f, -0.21f, 0f)
         };
-        arrowMesh.colors = Enumerable.Repeat(Color.white, arrowMesh.vertexCount).ToArray();
+        arrowMesh.colors = Enumerable.Repeat(new Color(0.91f, 0.74f, 1f), arrowMesh.vertexCount).ToArray();
         arrowMesh.triangles = new[] { 0, 1, 2, 0, 2, 3, 4, 5, 6 };
         arrowMesh.RecalculateBounds();
         arrow.GetComponent<MeshFilter>().sharedMesh = arrowMesh;
@@ -1812,12 +1596,6 @@ public class CatchPath : MonoBehaviour
     {
         ClearReleaseDiagnostics();
         ClearAveragePoints();
-        if (predictionLine != null)
-            Destroy(predictionLine.gameObject);
-        if (incomingBounceLine != null)
-            Destroy(incomingBounceLine.gameObject);
-        if (averageBounceLine != null)
-            Destroy(averageBounceLine.gameObject);
         Destroy(accelerationGraphTexture);
         Destroy(ballMarkerMaterial);
         Destroy(releaseMarkerMaterial);
@@ -1826,8 +1604,8 @@ public class CatchPath : MonoBehaviour
             Destroy(ballMarker.gameObject);
         if (releaseMarker != null)
             Destroy(releaseMarker.gameObject);
-        if (bounceMarker != null)
-            Destroy(bounceMarker.gameObject);
+        if (spikeMarker != null)
+            Destroy(spikeMarker.gameObject);
         if (ownedEventSystem != null)
             Destroy(ownedEventSystem);
 
@@ -1859,6 +1637,7 @@ public class CatchPath : MonoBehaviour
         unfilteredTimes = unfiltered.Select(sample => sample.Time).ToArray();
         retainedSampleIndices = FindRetainedSamples(unfiltered);
         timeline = retainedSampleIndices.Select(index => unfiltered[index]).ToArray();
+        LoadCatchVideo();
         FrameCatchIn3D();
         RefreshAcceleration();
         DrawAccelerationGraph();
